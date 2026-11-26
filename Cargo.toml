@@ -1,0 +1,17 @@
+[package]
+name = "kuku-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["Mxucc <128977511+Mxucc@users.noreply.github.com>"]
+repository = "https://github.com/kukuvm/kuku-core"
+homepage = "https://remote.kukuvm.com"
+description = "KuKuVM domain core: VM configuration, lifecycle state machine, and image policy"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.13", features = ["v4", "serde"] }
+tracing = "0.1"

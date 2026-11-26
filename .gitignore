@@ -1,0 +1,10 @@
+/target
+**/target/
+.DS_Store
+._*
+*.swp
+*.swo
+.idea/
+.vscode/
+.env
+.env.*

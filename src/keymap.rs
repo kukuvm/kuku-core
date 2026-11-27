@@ -589,7 +589,7 @@ mod tests {
     fn batch_import_from_dir_reports_per_file_outcomes_and_validates_shipped_presets() {
         let out_dir = temp_dir("batch-import-out");
         let presets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/keymap-presets");
+            .join("./fixtures/keymap-presets");
 
         let outcomes = import_profiles_from_dir(&out_dir, &presets_dir).unwrap();
         assert!(outcomes.len() >= 5, "expected at least 5 presets, got {}", outcomes.len());

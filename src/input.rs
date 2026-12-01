@@ -355,13 +355,11 @@ impl KeymapProfile {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    if let Ok(profile) = serde_json::from_str::<Self>(&raw) {
+            if p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(raw) = std::fs::read_to_string(&p)
+                    && let Ok(profile) = serde_json::from_str::<Self>(&raw) {
                         out.push(profile);
                     }
-                }
-            }
         }
         out.sort_by(|a, b| a.package_name.cmp(&b.package_name));
         out
@@ -457,9 +455,9 @@ impl InputDomainEvent {
     ) -> TouchSlotCommand {
         let mut command = self.project_to_resolution(resolution);
 
-        if let Some(config) = jitter {
-            if config.is_effective() {
-                if let Self::Tap { pressed: true, .. } = self {
+        if let Some(config) = jitter
+            && config.is_effective()
+                && let Self::Tap { pressed: true, .. } = self {
                     let dx = rng.offset(config.radius_px);
                     let dy = rng.offset(config.radius_px);
                     let max_x = resolution.0.saturating_sub(1) as i64;
@@ -467,8 +465,6 @@ impl InputDomainEvent {
                     command.x = (command.x as i64 + dx as i64).clamp(0, max_x) as u32;
                     command.y = (command.y as i64 + dy as i64).clamp(0, max_y) as u32;
                 }
-            }
-        }
 
         command
     }

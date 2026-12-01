@@ -95,13 +95,12 @@ impl RecordingOptions {
                 self.bit_rate_bps
             )));
         }
-        if let Some((width, height)) = self.size {
-            if width == 0 || height == 0 {
+        if let Some((width, height)) = self.size
+            && (width == 0 || height == 0) {
                 return Err(KukuError::Recording(
                     "recording frame size must be non-zero".to_owned(),
                 ));
             }
-        }
         Ok(())
     }
 }

@@ -62,18 +62,12 @@ impl BackgroundFrameCap {
 
 /// Workspace-wide runtime policy for focus-driven downgrade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct RuntimePolicy {
     /// Cap applied to background instances.
     pub background_frame_cap: BackgroundFrameCap,
 }
 
-impl Default for RuntimePolicy {
-    fn default() -> Self {
-        Self {
-            background_frame_cap: BackgroundFrameCap::default(),
-        }
-    }
-}
 
 impl RuntimePolicy {
     /// Computes the effective frame cap for one instance.

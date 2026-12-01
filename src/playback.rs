@@ -279,8 +279,8 @@ impl AutomationScript {
                     } else if was_down && !*pressed {
                         // Before lifting after a drag/swipe from A -> B, keep one endpoint press at B
                         // if distance from A was significant (> 3% screen), dropping all A..B trajectory noise.
-                        if let Some((ax, ay)) = pressed_anchor.get(slot).copied() {
-                            if (x_norm - ax).hypot(y_norm - ay) > 0.03 {
+                        if let Some((ax, ay)) = pressed_anchor.get(slot).copied()
+                            && (x_norm - ax).hypot(y_norm - ay) > 0.03 {
                                 out.push(RecordedEvent {
                                     offset_ms: item.offset_ms.saturating_sub(12),
                                     event: InputDomainEvent::Tap {
@@ -291,7 +291,6 @@ impl AutomationScript {
                                     },
                                 });
                             }
-                        }
                         slot_down.insert(*slot, false);
                         pressed_anchor.remove(slot);
                         out.push(item.clone());
@@ -306,8 +305,8 @@ impl AutomationScript {
                 }
                 other => {
                     // For continuous joystick/camera/aim events, collapse back-to-back near-duplicates.
-                    if let Some(prev) = out.last() {
-                        if let (
+                    if let Some(prev) = out.last()
+                        && let (
                             InputDomainEvent::Joystick { slot: s1, dx: dx1, dy: dy1, .. },
                             InputDomainEvent::Joystick { slot: s2, dx: dx2, dy: dy2, .. },
                         ) = (&prev.event, other)
@@ -317,7 +316,6 @@ impl AutomationScript {
                                 continue;
                             }
                         }
-                    }
                     out.push(item.clone());
                 }
             }

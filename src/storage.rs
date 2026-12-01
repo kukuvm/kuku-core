@@ -38,8 +38,7 @@ pub fn detect_os_locale_tag() -> String {
         if let Ok(out) = std::process::Command::new("defaults")
             .args(["read", "-g", "AppleLanguages"])
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 for line in txt.lines() {
                     let clean = line
@@ -50,12 +49,10 @@ pub fn detect_os_locale_tag() -> String {
                     }
                 }
             }
-        }
         if let Ok(out) = std::process::Command::new("defaults")
             .args(["read", "-g", "AppleLocale"])
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let clean = String::from_utf8_lossy(&out.stdout)
                     .trim()
                     .trim_matches('"')
@@ -67,7 +64,6 @@ pub fn detect_os_locale_tag() -> String {
                     }
                 }
             }
-        }
     }
     for env_key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(raw) = std::env::var(env_key) {
@@ -590,13 +586,11 @@ impl WorkspaceStore {
         let mut items = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(rec) = serde_json::from_str::<TrashedVmRecord>(&raw) {
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(raw) = std::fs::read_to_string(&path)
+                    && let Ok(rec) = serde_json::from_str::<TrashedVmRecord>(&raw) {
                         items.push(rec);
                     }
-                }
-            }
         }
         items.sort_by(|a, b| b.deleted_at_ms.cmp(&a.deleted_at_ms));
         items
@@ -691,13 +685,11 @@ impl WorkspaceStore {
         let mut configs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(cfg) = serde_json::from_str::<VmConfig>(&raw) {
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(raw) = std::fs::read_to_string(&path)
+                    && let Ok(cfg) = serde_json::from_str::<VmConfig>(&raw) {
                         configs.push(cfg);
                     }
-                }
-            }
         }
         configs.sort_by(|a, b| a.name.cmp(&b.name));
         configs
@@ -744,13 +736,11 @@ impl WorkspaceStore {
         let mut scripts = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(script) = AutomationScript::from_json(&raw) {
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(raw) = std::fs::read_to_string(&path)
+                    && let Ok(script) = AutomationScript::from_json(&raw) {
                         scripts.push(script);
                     }
-                }
-            }
         }
         scripts.sort_by(|a, b| a.name.cmp(&b.name));
         scripts

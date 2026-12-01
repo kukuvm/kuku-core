@@ -190,13 +190,12 @@ impl VmConfig {
             )));
         }
 
-        if let ImageSelection::PlayRoot { android_api } = self.image {
-            if android_api < MIN_ROOTAVD_ANDROID_API {
+        if let ImageSelection::PlayRoot { android_api } = self.image
+            && android_api < MIN_ROOTAVD_ANDROID_API {
                 return Err(KukuError::RootIncompatible(format!(
                     "Android API {android_api} is not supported by rootAVD ramdisk patching (minimum supported is API {MIN_ROOTAVD_ANDROID_API})"
                 )));
             }
-        }
 
         Ok(())
     }

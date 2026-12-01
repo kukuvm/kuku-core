@@ -703,6 +703,7 @@ impl VmManager {
     /// scoped to running members within those matching groups (enabling concurrent independent
     /// synchronized script/input execution per group). Otherwise, when legacy global sync is on,
     /// targets include all running instances.
+    #[allow(clippy::type_complexity)]
     fn collect_broadcast_targets(&self, source_id: &VmId) -> Result<((u32, u32), Vec<(VmId, (u32, u32))>)> {
         let groups = self
             .sync_groups
@@ -773,8 +774,8 @@ impl VmManager {
         let mut first_err: Option<KukuError> = None;
         for (target_id, target_res) in targets {
             let (scaled_x, scaled_y) = scale_touch_coordinate(x, y, source_res, target_res);
-            if let Ok(handle_arc) = self.get_handle(&target_id) {
-                if let Ok(mut handle) = handle_arc.lock() {
+            if let Ok(handle_arc) = self.get_handle(&target_id)
+                && let Ok(mut handle) = handle_arc.lock() {
                     if let Err(err) = handle.send_touch(scaled_x, scaled_y, pressure) {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -783,7 +784,6 @@ impl VmManager {
                         dispatched += 1;
                     }
                 }
-            }
         }
         if dispatched == 0
             && let Some(err) = first_err
@@ -822,8 +822,8 @@ impl VmManager {
                     }
                 })
                 .collect();
-            if let Ok(handle_arc) = self.get_handle(&target_id) {
-                if let Ok(mut handle) = handle_arc.lock() {
+            if let Ok(handle_arc) = self.get_handle(&target_id)
+                && let Ok(mut handle) = handle_arc.lock() {
                     if let Err(err) = handle.send_multitouch_batch(&scaled_events) {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -832,7 +832,6 @@ impl VmManager {
                         dispatched += 1;
                     }
                 }
-            }
         }
         if dispatched == 0
             && let Some(err) = first_err
@@ -848,8 +847,8 @@ impl VmManager {
         let mut dispatched = 0usize;
         let mut first_err: Option<KukuError> = None;
         for (id, _) in targets {
-            if let Ok(handle_arc) = self.get_handle(&id) {
-                if let Ok(mut handle) = handle_arc.lock() {
+            if let Ok(handle_arc) = self.get_handle(&id)
+                && let Ok(mut handle) = handle_arc.lock() {
                     if let Err(err) = handle.send_key(key, event_type) {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -858,7 +857,6 @@ impl VmManager {
                         dispatched += 1;
                     }
                 }
-            }
         }
         if dispatched == 0
             && let Some(err) = first_err
@@ -1598,11 +1596,13 @@ mod tests {
     fn synchronizer_broadcast_touch_scales_coordinates_across_instances() {
         #[derive(Default)]
         struct RecordingLauncher {
+            #[allow(clippy::type_complexity)]
             recorded: Arc<Mutex<Vec<(String, u32, u32, u16)>>>,
         }
 
         struct RecordingControl {
             id: String,
+            #[allow(clippy::type_complexity)]
             recorded: Arc<Mutex<Vec<(String, u32, u32, u16)>>>,
         }
 
@@ -1819,7 +1819,7 @@ mod tests {
         assert!(stopped.iter().all(|(_, res)| res.is_ok()));
 
         // Stopping again is an InvalidState for each instance, not a batch abort.
-        let again = mgr.batch_stop(&[id1.clone()]);
+        let again = mgr.batch_stop(std::slice::from_ref(&id1));
         assert!(matches!(again[0].1, Err(KukuError::InvalidState { .. })));
 
         let removed = mgr.batch_remove(&[id1, id2]);

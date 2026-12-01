@@ -76,13 +76,12 @@ impl GeoPoint {
                 self.longitude
             )));
         }
-        if let Some(altitude) = self.altitude_m {
-            if !altitude.is_finite() || !(MIN_ALTITUDE_M..=MAX_ALTITUDE_M).contains(&altitude) {
+        if let Some(altitude) = self.altitude_m
+            && (!altitude.is_finite() || !(MIN_ALTITUDE_M..=MAX_ALTITUDE_M).contains(&altitude)) {
                 return Err(KukuError::Location(format!(
                     "altitude must be a finite value within {MIN_ALTITUDE_M}..={MAX_ALTITUDE_M} metres, got {altitude}"
                 )));
             }
-        }
         Ok(())
     }
 

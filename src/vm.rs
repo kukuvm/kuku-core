@@ -119,7 +119,7 @@ pub struct VmConfig {
     /// Graphics backend mode (`KosmicKrisp`).
     pub graphics: GraphicsMode,
     /// Whether Magisk root via `rootAVD` ramdisk patching is enabled.
-    /// Can only be `true` when `image` is `ImageSelection::PlayRoot`.
+    /// Supported on `ImageSelection::PlayRoot` and on `ImageSelection::PureAosp` for API 29+.
     pub root_enabled: bool,
 }
 

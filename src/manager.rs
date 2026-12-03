@@ -1456,6 +1456,22 @@ impl VmManager {
             .unwrap_or_default()
     }
 
+    /// Returns `true` if `id` is the primary instance of either the legacy global synchronizer
+    /// (when enabled) or any enabled multi-group `SyncGroup`.
+    pub fn is_sync_primary(&self, id: &VmId) -> bool {
+        if self.is_sync_enabled() && self.primary_id().as_ref() == Some(id) {
+            return true;
+        }
+        self.sync_groups
+            .read()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .any(|g| g.enabled && g.primary_id.as_ref() == Some(id))
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns the **effective** frame cap for an instance (`None` = uncapped).
     ///
     /// Recomputed from the policy on every call, so a primary-instance change or a focus flip takes
@@ -1467,7 +1483,7 @@ impl VmManager {
             .ok()
             .and_then(|runtime| runtime.get(id).map(|state| (state.focus, state.cap_override)))
             .unwrap_or((FocusState::Focused, None));
-        let is_primary = self.primary_id().as_ref() == Some(id);
+        let is_primary = self.primary_id().as_ref() == Some(id) || self.is_sync_primary(id);
         self.runtime_policy
             .read()
             .map(|policy| policy.frame_cap(focus, is_primary, cap_override))
@@ -2154,6 +2170,14 @@ mod tests {
 
         assert!(mgr.is_vm_synced(&a1));
         assert!(mgr.is_vm_synced(&b1));
+        assert!(mgr.is_sync_primary(&a1));
+        assert!(mgr.is_sync_primary(&b1));
+        assert!(!mgr.is_sync_primary(&a2));
+        // Unfocused SyncGroup primary must remain exempt from G1 background frame cap; follower is capped.
+        mgr.set_focus_state(&a1, FocusState::Background).unwrap();
+        mgr.set_focus_state(&a2, FocusState::Background).unwrap();
+        assert_eq!(mgr.frame_cap(&a1), None);
+        assert!(mgr.frame_cap(&a2).is_some());
         // Broadcasting from Group A primary must hit only Group A's 2 instances.
         assert_eq!(mgr.broadcast_touch(&a1, 500, 400, 800).unwrap(), 2);
         // Broadcasting from Group B primary hits only Group B's 2 instances concurrently.

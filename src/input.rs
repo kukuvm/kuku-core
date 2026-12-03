@@ -523,7 +523,54 @@ impl InputDomainEvent {
                 in_range(end_x_norm, "end_x_norm")?;
                 in_range(end_y_norm, "end_y_norm")?;
             }
-            _ => {}
+            Self::CameraLook {
+                anchor_x_norm,
+                anchor_y_norm,
+                sensitivity,
+                delta_x_norm,
+                delta_y_norm,
+                ..
+            } => {
+                in_range(anchor_x_norm, "anchor_x_norm")?;
+                in_range(anchor_y_norm, "anchor_y_norm")?;
+                if !sensitivity.is_finite() || sensitivity <= 0.0 {
+                    return Err(KukuError::Automation(format!(
+                        "sensitivity must be a finite positive value, got {sensitivity}"
+                    )));
+                }
+                if !delta_x_norm.is_finite() {
+                    return Err(KukuError::Automation(format!(
+                        "delta_x_norm must be finite, got {delta_x_norm}"
+                    )));
+                }
+                if !delta_y_norm.is_finite() {
+                    return Err(KukuError::Automation(format!(
+                        "delta_y_norm must be finite, got {delta_y_norm}"
+                    )));
+                }
+            }
+            Self::AimedSkill {
+                origin_x_norm,
+                origin_y_norm,
+                range_norm,
+                aim_dx,
+                aim_dy,
+                ..
+            } => {
+                in_range(origin_x_norm, "origin_x_norm")?;
+                in_range(origin_y_norm, "origin_y_norm")?;
+                in_range(range_norm, "range_norm")?;
+                if !aim_dx.is_finite() {
+                    return Err(KukuError::Automation(format!(
+                        "aim_dx must be finite, got {aim_dx}"
+                    )));
+                }
+                if !aim_dy.is_finite() {
+                    return Err(KukuError::Automation(format!(
+                        "aim_dy must be finite, got {aim_dy}"
+                    )));
+                }
+            }
         }
 
         Ok(())
@@ -533,6 +580,82 @@ impl InputDomainEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_normalized_checks_camera_look_and_aimed_skill() {
+        let valid_cam = InputDomainEvent::CameraLook {
+            slot: 1,
+            anchor_x_norm: 0.7,
+            anchor_y_norm: 0.5,
+            sensitivity: 1.0,
+            delta_x_norm: 0.05,
+            delta_y_norm: -0.02,
+        };
+        assert!(valid_cam.validate_normalized().is_ok());
+
+        let invalid_cam_anchor = InputDomainEvent::CameraLook {
+            slot: 1,
+            anchor_x_norm: 1.2,
+            anchor_y_norm: 0.5,
+            sensitivity: 1.0,
+            delta_x_norm: 0.0,
+            delta_y_norm: 0.0,
+        };
+        assert!(invalid_cam_anchor.validate_normalized().is_err());
+
+        let invalid_cam_sens = InputDomainEvent::CameraLook {
+            slot: 1,
+            anchor_x_norm: 0.5,
+            anchor_y_norm: 0.5,
+            sensitivity: 0.0,
+            delta_x_norm: 0.0,
+            delta_y_norm: 0.0,
+        };
+        assert!(invalid_cam_sens.validate_normalized().is_err());
+
+        let invalid_cam_nan = InputDomainEvent::CameraLook {
+            slot: 1,
+            anchor_x_norm: 0.5,
+            anchor_y_norm: 0.5,
+            sensitivity: 1.0,
+            delta_x_norm: f32::NAN,
+            delta_y_norm: 0.0,
+        };
+        assert!(invalid_cam_nan.validate_normalized().is_err());
+
+        let valid_skill = InputDomainEvent::AimedSkill {
+            slot: 2,
+            origin_x_norm: 0.8,
+            origin_y_norm: 0.8,
+            range_norm: 0.12,
+            aim_dx: 0.5,
+            aim_dy: -0.5,
+            active: true,
+        };
+        assert!(valid_skill.validate_normalized().is_ok());
+
+        let invalid_skill_range = InputDomainEvent::AimedSkill {
+            slot: 2,
+            origin_x_norm: 0.8,
+            origin_y_norm: 0.8,
+            range_norm: -0.1,
+            aim_dx: 0.5,
+            aim_dy: 0.0,
+            active: true,
+        };
+        assert!(invalid_skill_range.validate_normalized().is_err());
+
+        let invalid_skill_inf = InputDomainEvent::AimedSkill {
+            slot: 2,
+            origin_x_norm: 0.8,
+            origin_y_norm: 0.8,
+            range_norm: 0.1,
+            aim_dx: f32::INFINITY,
+            aim_dy: 0.0,
+            active: true,
+        };
+        assert!(invalid_skill_inf.validate_normalized().is_err());
+    }
 
     #[test]
     fn projects_three_simultaneous_slots_across_resolutions() {

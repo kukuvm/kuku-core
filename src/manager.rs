@@ -19,7 +19,7 @@ struct InstanceRuntime {
     cap_override: Option<u32>,
 }
 
-use crate::integration::{AdbEndpoint, RootStatus};
+use crate::integration::{AdbEndpoint, RootStatus, VmRuntime};
 /// Default Apple Silicon Hypervisor.framework address space hard limit (`kern.hv.max_address_spaces = 128`).
 pub const DEFAULT_MAX_HV_ADDRESS_SPACES: usize = 128;
 
@@ -257,16 +257,29 @@ impl VmHandle {
 /// Strategy trait used by `VmManager` to spawn a QEMU process and establish its QMP client.
 pub trait VmLauncher: Send + Sync {
     fn launch(&self, config: &VmConfig) -> Result<VmHandle>;
+
+    /// Re-attaches to an already-running QEMU instance described by `rt` without restarting the guest (`docs/17` §ADR-1).
+    fn adopt(&self, _config: &VmConfig, _rt: &VmRuntime) -> Result<VmHandle> {
+        Err(KukuError::Backend(
+            "launcher does not support adopting live instances".to_owned(),
+        ))
+    }
 }
 
 /// Default no-op launcher used for configuration and state-machine testing before attaching HVF.
 struct DryRunLauncher;
 
-struct DryRunControl;
+struct DryRunControl {
+    serial: Option<String>,
+}
 
 impl VmInstanceControl for DryRunControl {
     fn send_touch(&mut self, _x: u32, _y: u32, _pressure: u16) -> Result<()> {
         Ok(())
+    }
+
+    fn adb_serial(&self) -> Option<String> {
+        self.serial.clone()
     }
 
     fn shutdown(&mut self) -> Result<()> {
@@ -281,7 +294,22 @@ impl VmLauncher for DryRunLauncher {
             config.id.clone(),
             None,
             qmp_socket,
-            Box::new(DryRunControl),
+            Box::new(DryRunControl { serial: None }),
+        ))
+    }
+
+    fn adopt(&self, config: &VmConfig, rt: &VmRuntime) -> Result<VmHandle> {
+        let qmp_socket = rt
+            .qmp_socket
+            .clone()
+            .unwrap_or_else(|| format!("/tmp/kukuvm-{}.qmp.sock", config.id));
+        Ok(VmHandle::new(
+            config.id.clone(),
+            rt.qemu_pid,
+            qmp_socket,
+            Box::new(DryRunControl {
+                serial: rt.serial.clone(),
+            }),
         ))
     }
 }
@@ -301,6 +329,7 @@ struct ManagedVm {
     status: VmStatus,
     started_at_ms: Option<u64>,
     is_external: bool,
+    is_adopted: bool,
 }
 
 /// Sole authority for VM lifecycle management, per-instance `VmHandle` locks, multi-instance synchronizer,
@@ -392,6 +421,24 @@ impl VmManager {
             return Err(KukuError::VmAlreadyExists(id.to_string()));
         }
 
+        if let Some(requested) = config.stable_serial {
+            let mut conflict_holder: Option<String> = None;
+            for (other_id, other_vm) in instances.iter() {
+                if other_id != &id && other_vm.config.stable_serial == Some(requested) {
+                    conflict_holder = match conflict_holder {
+                        Some(prev) if prev.as_str() <= other_id.as_str() => Some(prev),
+                        _ => Some(other_id.as_str().to_owned()),
+                    };
+                }
+            }
+            if let Some(holder_vm) = conflict_holder {
+                return Err(KukuError::StableSerialConflict {
+                    requested,
+                    holder_vm,
+                });
+            }
+        }
+
         let is_first = instances.is_empty();
         instances.insert(
             id.clone(),
@@ -400,6 +447,7 @@ impl VmManager {
                 status: VmStatus::Stopped,
                 started_at_ms: None,
                 is_external: false,
+                is_adopted: false,
             },
         );
         drop(instances);
@@ -492,6 +540,7 @@ impl VmManager {
                     if let Some(vm) = instances.get_mut(id) {
                         vm.status = VmStatus::Running;
                         vm.started_at_ms = Some(now_unix_ms());
+                        vm.is_adopted = false;
                     }
                 }
                 // A handle created after a focus/cap change still needs the current effective cap
@@ -517,6 +566,12 @@ impl VmManager {
 
     /// Stops a running VM instance by issuing QMP `quit` via its dedicated `VmHandle`.
     pub fn stop(&self, id: &VmId) -> Result<()> {
+        let has_handle = self
+            .handles
+            .read()
+            .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?
+            .contains_key(id);
+
         {
             let mut instances = self
                 .instances
@@ -526,7 +581,7 @@ impl VmManager {
                 .get_mut(id)
                 .ok_or_else(|| KukuError::VmNotFound(id.to_string()))?;
 
-            if vm.status != VmStatus::Running {
+            if vm.status != VmStatus::Running && !vm.is_adopted && !has_handle {
                 return Err(KukuError::InvalidState {
                     id: id.to_string(),
                     action: "stop",
@@ -561,6 +616,7 @@ impl VmManager {
             if let Some(vm) = instances.get_mut(id) {
                 vm.status = VmStatus::Stopped;
                 vm.started_at_ms = None;
+                vm.is_adopted = false;
             }
         }
 
@@ -953,6 +1009,7 @@ impl VmManager {
                     status: VmStatus::Running,
                     started_at_ms: Some(now_unix_ms()),
                     is_external: true,
+                    is_adopted: false,
                 },
             );
         }
@@ -985,6 +1042,102 @@ impl VmManager {
         }
         let _ = self.stop(id);
         self.remove(id)
+    }
+
+    /// Re-attaches to an already-running local QEMU instance described by [`VmRuntime`] (`docs/17` §ADR-1).
+    ///
+    /// Unlike [`VmManager::attach_external_running`], adopted local VMs keep `is_external = false`
+    /// and set `is_adopted = true` so they continue to count toward Hypervisor address spaces and
+    /// host RAM admission limits.
+    pub fn adopt(&self, rt: &VmRuntime) -> Result<()> {
+        let has_live_handle = self
+            .handles
+            .read()
+            .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?
+            .contains_key(&rt.vm_id);
+
+        let config = {
+            let mut instances = self
+                .instances
+                .write()
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
+            let vm = instances
+                .get_mut(&rt.vm_id)
+                .ok_or_else(|| KukuError::VmNotFound(rt.vm_id.to_string()))?;
+            if vm.status == VmStatus::Running && has_live_handle {
+                vm.started_at_ms = Some(rt.started_at_ms);
+                return Ok(());
+            }
+            vm.config.clone()
+        };
+
+        let handle = self.launcher.adopt(&config, rt)?;
+        self.adopt_with_handle(rt, handle)
+    }
+
+    /// Registers a pre-constructed [`VmHandle`] as an adopted live VM instance (`docs/17` §ADR-1).
+    pub fn adopt_with_handle(&self, rt: &VmRuntime, handle: VmHandle) -> Result<()> {
+        {
+            let mut instances = self
+                .instances
+                .write()
+                .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
+            let vm = instances
+                .get_mut(&rt.vm_id)
+                .ok_or_else(|| KukuError::VmNotFound(rt.vm_id.to_string()))?;
+            vm.status = VmStatus::Running;
+            vm.started_at_ms = Some(rt.started_at_ms);
+            vm.is_adopted = true;
+        }
+        {
+            let mut handles = self
+                .handles
+                .write()
+                .map_err(|_| KukuError::Backend("VmManager handles RwLock poisoned".to_owned()))?;
+            handles.insert(rt.vm_id.clone(), Arc::new(Mutex::new(handle)));
+        }
+        self.apply_frame_cap(&rt.vm_id)?;
+        Ok(())
+    }
+
+    /// Returns `true` when `id` is currently running as an adopted live QEMU instance (`docs/17` §ADR-1).
+    pub fn is_adopted(&self, id: &VmId) -> bool {
+        self.instances
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).map(|vm| vm.is_adopted))
+            .unwrap_or(false)
+    }
+
+    /// Detaches all adopted VM handles without invoking `shutdown()`, leaving the underlying QEMU
+    /// processes alive for the active Owner (`docs/17` §ADR-1 attach-only GUI exit).
+    pub fn detach_adopted_without_stopping(&self) {
+        let adopted_ids: Vec<VmId> = {
+            let mut instances = self
+                .instances
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut ids = Vec::new();
+            for (id, vm) in instances.iter_mut() {
+                if vm.is_adopted {
+                    vm.is_adopted = false;
+                    vm.status = VmStatus::Stopped;
+                    vm.started_at_ms = None;
+                    ids.push(id.clone());
+                }
+            }
+            ids
+        };
+
+        if !adopted_ids.is_empty() {
+            let mut handles = self
+                .handles
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &adopted_ids {
+                handles.remove(id);
+            }
+        }
     }
 
     /// Sends a QMP `balloon` target memory command (in MiB) to a running VM (L1/L5 memory reclamation).
@@ -1119,7 +1272,9 @@ impl VmManager {
         }
     }
 
-    /// Updates the configuration of a stopped or failed VM after validating domain invariants.
+    /// Updates the configuration of a VM after validating domain invariants and cross-VM `stable_serial`
+    /// uniqueness. Hardware/boot fields require a stopped or failed VM; integration policy fields
+    /// (`stable_serial`, `window_mode`, `push_dex_readonly`, `root_mode`) can also be updated while running (`docs/17` §8).
     pub fn update_config(&self, config: VmConfig) -> Result<()> {
         config.validate()?;
         if config.memory_mb > self.admission.max_total_memory_mb {
@@ -1133,11 +1288,44 @@ impl VmManager {
             .instances
             .write()
             .map_err(|_| KukuError::Backend("VmManager instances RwLock poisoned".to_owned()))?;
+        if !instances.contains_key(&config.id) {
+            return Err(KukuError::VmNotFound(config.id.to_string()));
+        }
+
+        if let Some(requested) = config.stable_serial {
+            let mut conflict_holder: Option<String> = None;
+            for (other_id, other_vm) in instances.iter() {
+                if other_id != &config.id && other_vm.config.stable_serial == Some(requested) {
+                    conflict_holder = match conflict_holder {
+                        Some(prev) if prev.as_str() <= other_id.as_str() => Some(prev),
+                        _ => Some(other_id.as_str().to_owned()),
+                    };
+                }
+            }
+            if let Some(holder_vm) = conflict_holder {
+                return Err(KukuError::StableSerialConflict {
+                    requested,
+                    holder_vm,
+                });
+            }
+        }
+
         let vm = instances
             .get_mut(&config.id)
             .ok_or_else(|| KukuError::VmNotFound(config.id.to_string()))?;
 
-        if matches!(vm.status, VmStatus::Running | VmStatus::Starting | VmStatus::Stopping) {
+        let boot_fields_unchanged = vm.config.name == config.name
+            && vm.config.cores == config.cores
+            && vm.config.memory_mb == config.memory_mb
+            && vm.config.resolution == config.resolution
+            && vm.config.refresh_rate == config.refresh_rate
+            && vm.config.image == config.image
+            && vm.config.graphics == config.graphics
+            && vm.config.root_enabled == config.root_enabled;
+
+        if matches!(vm.status, VmStatus::Starting | VmStatus::Stopping)
+            || (vm.status == VmStatus::Running && !boot_fields_unchanged)
+        {
             return Err(KukuError::InvalidState {
                 id: config.id.to_string(),
                 action: "update_config",
@@ -1231,6 +1419,7 @@ impl VmManager {
         let mut cloned = vm.config.clone();
         cloned.id = target_id;
         cloned.name = clone_name;
+        cloned.stable_serial = None;
         cloned.validate()?;
         Ok(cloned)
     }
@@ -1392,6 +1581,7 @@ impl VmManager {
                 let mut summary =
                     VmSummary::from_config_and_status(&vm.config, vm.status.clone(), is_primary);
                 summary.started_at_ms = vm.started_at_ms;
+                summary.is_adopted = vm.is_adopted;
                 summary
             })
             .collect();
@@ -1571,6 +1761,10 @@ mod tests {
             image: ImageSelection::PureAosp { android_api: 35 },
             graphics: GraphicsMode::KosmicKrisp,
             root_enabled: false,
+            stable_serial: None,
+            window_mode: crate::integration::WindowMode::Auto,
+            push_dex_readonly: true,
+            root_mode: crate::integration::RootMode::SuOnly,
         }
     }
 
@@ -2187,5 +2381,215 @@ mod tests {
         mgr.stop(&a2).unwrap();
         mgr.stop(&b1).unwrap();
         mgr.stop(&b2).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_stable_serial_across_vms_and_clears_on_clone() {
+        let mgr = VmManager::new();
+        let mut cfg1 = test_config("vm-serial-1");
+        cfg1.stable_serial = Some(5554);
+        let id1 = mgr.create(cfg1).unwrap();
+
+        // Creating a second VM with the same stable_serial fails with StableSerialConflict.
+        let mut cfg2 = test_config("vm-serial-2");
+        cfg2.stable_serial = Some(5554);
+        let err = mgr.create(cfg2.clone()).unwrap_err();
+        assert!(matches!(
+            err,
+            KukuError::StableSerialConflict {
+                requested: 5554,
+                ref holder_vm
+            } if holder_vm == "vm-serial-1"
+        ));
+        assert_eq!(err.error_code(), "stable_serial_conflict");
+
+        // Different even console port succeeds.
+        cfg2.stable_serial = Some(5556);
+        let id2 = mgr.create(cfg2).unwrap();
+
+        // Updating id2 to collide with id1 via update_config or batch_update_config is also rejected.
+        let results = mgr.batch_update_config(&[(
+            id2.clone(),
+            VmConfigPatch {
+                stable_serial: Some(5554),
+                ..Default::default()
+            },
+        )]);
+        assert!(matches!(
+            results[0].1,
+            Err(KukuError::StableSerialConflict {
+                requested: 5554,
+                ..
+            })
+        ));
+
+        // Cloning id1 clears stable_serial so the clone can be registered without colliding.
+        let cloned_cfg = mgr
+            .prepare_clone_config(&id1, VmId::from("vm-serial-clone"), None)
+            .unwrap();
+        assert_eq!(cloned_cfg.stable_serial, None);
+        mgr.create(cloned_cfg).unwrap();
+
+        // Running VM allows hot-updating integration policy fields (root_mode / stable_serial)
+        // while still rejecting hardware/boot changes.
+        mgr.start(&id1).unwrap();
+        let mut live_cfg = mgr.get_config(&id1).unwrap();
+        live_cfg.root_mode = crate::integration::RootMode::Auto;
+        live_cfg.stable_serial = Some(5560);
+        mgr.update_config(live_cfg.clone()).unwrap();
+        let summary = mgr.list().into_iter().find(|s| s.id == id1).unwrap();
+        assert_eq!(summary.root_mode, crate::integration::RootMode::Auto);
+        assert_eq!(summary.stable_serial, Some(5560));
+
+        live_cfg.cores = 8;
+        assert!(matches!(
+            mgr.update_config(live_cfg),
+            Err(KukuError::InvalidState { .. })
+        ));
+        mgr.stop(&id1).unwrap();
+    }
+
+    #[test]
+    fn adopt_marks_running_counts_admission_and_supports_clean_stop_or_detach() {
+        use crate::integration::{DisplayMode, OwnerKind, RootMode};
+
+        struct TrackingControl {
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl VmInstanceControl for TrackingControl {
+            fn send_touch(&mut self, _x: u32, _y: u32, _pressure: u16) -> Result<()> {
+                Ok(())
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let policy = HostAdmissionPolicy {
+            max_hv_address_spaces: 1,
+            max_total_memory_mb: 4096,
+        };
+        let mgr = VmManager::with_launcher_and_admission(Box::new(DryRunLauncher), policy);
+
+        let id1 = mgr
+            .create(test_config_with_res("vm-adopt-1", (1920, 1080), 4096))
+            .unwrap();
+        let id2 = mgr
+            .create(test_config_with_res("vm-adopt-2", (1920, 1080), 2048))
+            .unwrap();
+
+        let rt1 = VmRuntime {
+            vm_id: id1.clone(),
+            owner_pid: 7777,
+            owner_kind: OwnerKind::Headless,
+            serial: Some("emulator-5554".to_owned()),
+            console_port: Some(5554),
+            adb_port: Some(5555),
+            grpc_port: Some(8556),
+            qmp_socket: Some("/tmp/vm-adopt-1.qmp".to_owned()),
+            iosurface_socket: Some("/tmp/vm-adopt-1.iosurface".to_owned()),
+            qemu_pid: Some(7788),
+            started_at_ms: 500_000,
+            heartbeat_ms: 503_000,
+            display: DisplayMode::Headless,
+            window_hidden: false,
+            root_mode: RootMode::SuOnly,
+            capabilities: None,
+            capabilities_cached_at_ms: None,
+        };
+
+        // Unknown VM cannot be adopted.
+        let mut ghost_rt = rt1.clone();
+        ghost_rt.vm_id = VmId::from("ghost-vm");
+        assert!(matches!(
+            mgr.adopt(&ghost_rt),
+            Err(KukuError::VmNotFound(_))
+        ));
+
+        mgr.adopt(&rt1).expect("adopt registered VM");
+        assert!(mgr.is_adopted(&id1));
+        assert!(!mgr.is_external_instance(&id1));
+        assert_eq!(mgr.get_pid(&id1), Some(7788));
+        assert_eq!(
+            mgr.adb_endpoint(&id1).map(|ep| ep.port),
+            Some(5555)
+        );
+
+        let summary = mgr.list().into_iter().find(|s| s.id == id1).unwrap();
+        assert_eq!(summary.status, VmStatus::Running);
+        assert!(summary.is_adopted);
+        assert_eq!(summary.started_at_ms, Some(500_000));
+
+        // Adopted local VM counts toward HostAdmissionPolicy (unlike external kuku-remote phones).
+        let snap = mgr.admission_snapshot();
+        assert_eq!(snap.active_vms, 1);
+        assert_eq!(snap.allocated_memory_mb, 4096);
+        assert!(matches!(
+            mgr.start(&id2),
+            Err(KukuError::AdmissionDenied(_))
+        ));
+
+        // Re-adopting an already-live handle is idempotent and updates started_at_ms.
+        let mut rt1_refresh = rt1.clone();
+        rt1_refresh.started_at_ms = 501_000;
+        mgr.adopt(&rt1_refresh).unwrap();
+        assert_eq!(
+            mgr.list()
+                .into_iter()
+                .find(|s| s.id == id1)
+                .unwrap()
+                .started_at_ms,
+            Some(501_000)
+        );
+
+        // Stopping an adopted VM cleanly shuts it down and clears is_adopted.
+        mgr.stop(&id1).expect("stop adopted VM");
+        assert!(!mgr.is_adopted(&id1));
+        let stopped_summary = mgr.list().into_iter().find(|s| s.id == id1).unwrap();
+        assert_eq!(stopped_summary.status, VmStatus::Stopped);
+        assert!(!stopped_summary.is_adopted);
+        assert_eq!(mgr.admission_snapshot().active_vms, 0);
+
+        // Adopt with a tracking handle and verify detach_adopted_without_stopping does NOT call shutdown().
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let handle = VmHandle::new(
+            id1.clone(),
+            Some(8899),
+            "/tmp/vm-adopt-1.qmp",
+            Box::new(TrackingControl {
+                shutdown_called: Arc::clone(&shutdown_called),
+            }),
+        );
+        mgr.adopt_with_handle(&rt1, handle).unwrap();
+        assert!(mgr.is_adopted(&id1));
+
+        mgr.detach_adopted_without_stopping();
+        assert!(
+            !shutdown_called.load(Ordering::SeqCst),
+            "attach-only detach must never invoke shutdown() on the owner's QEMU process"
+        );
+        assert!(!mgr.is_adopted(&id1));
+        assert_eq!(
+            mgr.list().into_iter().find(|s| s.id == id1).unwrap().status,
+            VmStatus::Stopped
+        );
+
+        // Default VmLauncher::adopt returns a clear Backend error when unimplemented.
+        struct MinimalLauncher;
+        impl VmLauncher for MinimalLauncher {
+            fn launch(&self, config: &VmConfig) -> Result<VmHandle> {
+                Ok(VmHandle::new(
+                    config.id.clone(),
+                    None,
+                    "/tmp/min.qmp",
+                    Box::new(DryRunControl { serial: None }),
+                ))
+            }
+        }
+        let min_mgr = VmManager::with_launcher(Box::new(MinimalLauncher));
+        min_mgr.create(test_config("vm-adopt-1")).unwrap();
+        let err = min_mgr.adopt(&rt1).unwrap_err();
+        assert!(matches!(err, KukuError::Backend(_)));
     }
 }

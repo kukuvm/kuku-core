@@ -1,10 +1,45 @@
+use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{KukuError, Result};
+use crate::integration::VmRuntime;
 use crate::playback::AutomationScript;
 use crate::vm::{DEFAULT_RESOLUTION, VmConfig, VmId};
+
+/// Current schema version for `data_dir/settings.json` (`docs/17` §6.2).
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+
+fn default_schema_version() -> u32 {
+    SETTINGS_SCHEMA_VERSION
+}
+
+fn default_display_backend() -> String {
+    "embedded".to_owned()
+}
+
+fn default_cores() -> u8 {
+    4
+}
+
+fn default_memory_mb() -> u32 {
+    4096
+}
+
+fn default_resolution() -> (u32, u32) {
+    DEFAULT_RESOLUTION
+}
+
+fn default_refresh_rate() -> u32 {
+    144
+}
+
+fn default_active_keymap_package() -> String {
+    "com.kukuvm.default".to_owned()
+}
 
 fn default_true() -> bool {
     true
@@ -109,14 +144,23 @@ fn default_gpu_acceleration_mode() -> String {
 /// Persistent global emulator preferences stored at `data_dir/settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default = "default_display_backend")]
     pub display_backend: String,
+    #[serde(default)]
     pub shared_dir: Option<PathBuf>,
+    #[serde(default = "default_cores")]
     pub default_cores: u8,
+    #[serde(default = "default_memory_mb")]
     pub default_memory_mb: u32,
+    #[serde(default = "default_resolution")]
     pub default_resolution: (u32, u32),
+    #[serde(default = "default_refresh_rate")]
     pub default_refresh_rate: u32,
+    #[serde(default = "default_active_keymap_package")]
     pub active_keymap_package: String,
+    #[serde(default)]
     pub tos_acknowledged: bool,
     /// Maps newly posted Android guest notifications to macOS Notification Center (default: false).
     #[serde(default)]
@@ -193,25 +237,40 @@ pub struct AppSettings {
     /// TCP port for the built-in `kuku-remote` Host Agent (default: 17582).
     #[serde(default = "default_remote_port")]
     pub remote_port: u16,
-    /// Optional 6-digit unattended remote security PIN (empty = LAN open / mesh-token only).
+    /// Enables 5-minute rotating dynamic security codes on the built-in `kuku-remote` Host Agent (default: true).
+    #[serde(default = "default_true")]
+    pub remote_dynamic_code_enabled: bool,
+    /// Optional custom static remote password (empty = unset; can coexist with `remote_dynamic_code_enabled` and manual consent).
     #[serde(default)]
     pub remote_security_pin: String,
     /// Optional custom host display name advertised to `kuku-remote` peers.
     #[serde(default)]
     pub remote_device_name: String,
+    /// Enables the `kukuvm-adb` / `kukuvm-mumu` external script compatibility surface (default: true; `docs/17` §6.2).
+    #[serde(default = "default_true")]
+    pub adb_compat_enabled: bool,
+    /// Opt-in default `adb root` preference for non-PlayRoot instances (default: false; never auto-applied to `PlayRoot`).
+    #[serde(default)]
+    pub adb_root_default: bool,
+    /// Automatically launches `KuKuVM.app` GUI when headless `--mcp` or compat CLI needs an owner (default: true; `docs/17` §ADR-1).
+    #[serde(default = "default_true")]
+    pub owner_autostart_gui: bool,
+    /// Optional custom directory where `kukuvm-mumu` / `kukuvm-adb` PATH shims were installed.
+    #[serde(default)]
+    pub compat_bin_dir: Option<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
-            display_backend: "embedded".to_owned(),
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            display_backend: default_display_backend(),
             shared_dir: None,
-            default_cores: 4,
-            default_memory_mb: 4096,
-            default_resolution: DEFAULT_RESOLUTION,
-            default_refresh_rate: 144,
-            active_keymap_package: "com.kukuvm.default".to_owned(),
+            default_cores: default_cores(),
+            default_memory_mb: default_memory_mb(),
+            default_resolution: default_resolution(),
+            default_refresh_rate: default_refresh_rate(),
+            active_keymap_package: default_active_keymap_package(),
             tos_acknowledged: false,
             mirror_guest_notifications: false,
             show_fps_overlay: false,
@@ -237,10 +296,145 @@ impl Default for AppSettings {
             hardware_video_decode: true,
             remote_enabled: true,
             remote_port: default_remote_port(),
+            remote_dynamic_code_enabled: true,
             remote_security_pin: String::new(),
             remote_device_name: String::new(),
+            adb_compat_enabled: true,
+            adb_root_default: false,
+            owner_autostart_gui: true,
+            compat_bin_dir: None,
         }
     }
+}
+
+/// Structured error returned when loading or migrating `settings.json` (`docs/17` §6.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLoadError {
+    CorruptJson {
+        message: String,
+        backup_path: Option<PathBuf>,
+    },
+    Io(String),
+}
+
+impl fmt::Display for SettingsLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CorruptJson {
+                message,
+                backup_path: Some(bak),
+            } => write!(
+                f,
+                "corrupt settings.json (backed up to {}): {message}",
+                bak.display()
+            ),
+            Self::CorruptJson {
+                message,
+                backup_path: None,
+            } => write!(f, "corrupt settings.json: {message}"),
+            Self::Io(msg) => write!(f, "failed to read settings.json: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsLoadError {}
+
+/// Losslessly migrates raw `settings.json` text (including partial/legacy v0 or v1 payloads)
+/// to `schema_version = 2` while rejecting non-object or malformed JSON (`docs/17` §6.2).
+///
+/// Returns `(settings, migrated)`, where `migrated` is `true` when the raw JSON object had
+/// `schema_version < SETTINGS_SCHEMA_VERSION` or omitted any of the v2 keys
+/// (`adb_compat_enabled`, `adb_root_default`, `owner_autostart_gui`, `compat_bin_dir`).
+pub fn migrate_settings_with_status(
+    raw: &str,
+) -> std::result::Result<(AppSettings, bool), SettingsLoadError> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| SettingsLoadError::CorruptJson {
+            message: err.to_string(),
+            backup_path: None,
+        })?;
+    let Some(obj) = value.as_object() else {
+        return Err(SettingsLoadError::CorruptJson {
+            message: "settings.json root must be a JSON object".to_owned(),
+            backup_path: None,
+        });
+    };
+    let raw_version = obj
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let missing_v2_keys = [
+        "adb_compat_enabled",
+        "adb_root_default",
+        "owner_autostart_gui",
+        "compat_bin_dir",
+    ]
+    .iter()
+    .any(|k| !obj.contains_key(*k));
+    let migrated = raw_version < u64::from(SETTINGS_SCHEMA_VERSION) || missing_v2_keys;
+
+    let mut settings: AppSettings =
+        serde_json::from_value(value).map_err(|err| SettingsLoadError::CorruptJson {
+            message: err.to_string(),
+            backup_path: None,
+        })?;
+    if settings.schema_version < SETTINGS_SCHEMA_VERSION {
+        settings.schema_version = SETTINGS_SCHEMA_VERSION;
+    }
+    Ok((settings, migrated))
+}
+
+/// Losslessly migrates raw `settings.json` text (including partial/legacy v0 or v1 payloads)
+/// to `schema_version = 2` while rejecting non-object or malformed JSON (`docs/17` §6.2).
+pub fn migrate_settings(raw: &str) -> std::result::Result<AppSettings, SettingsLoadError> {
+    migrate_settings_with_status(raw).map(|(settings, _)| settings)
+}
+
+/// Atomically writes `bytes` to `path` by writing and flushing a sibling `.{filename}.tmp.{pid}.{uuid}`
+/// file and renaming it into place (`docs/17` §ADR-1 & §6.2).
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            KukuError::InvalidConfig(format!(
+                "atomic_write target has no valid file name: {}",
+                path.display()
+            ))
+        })?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        let _ = file.sync_all();
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(KukuError::Io(err));
+    }
+    Ok(())
 }
 
 /// Generates a 15-digit Luhn-valid IMEI string from an arbitrary numeric seed.
@@ -273,6 +467,51 @@ pub fn generate_luhn_imei(seed: u64) -> String {
     out
 }
 
+/// Validates and normalizes an Android `SSAID` / `android_id` (empty = unset, or 16 hex digits).
+pub fn normalize_android_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() != 16 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(KukuError::InvalidConfig(format!(
+            "Invalid `android_id` {raw:?}: expected 16 hexadecimal characters (e.g. `9774d56d682e549c`)"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validates and normalizes a unicast Ethernet/Wi-Fi MAC address (`XX:XX:XX:XX:XX:XX`, empty = unset).
+pub fn normalize_mac_address(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Vec<&str> = trimmed.split([':', '-']).collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err(KukuError::InvalidConfig(format!(
+            "Invalid `mac_address` {raw:?}: expected 6 hex octets `XX:XX:XX:XX:XX:XX` (e.g. `02:00:00:00:00:01`)"
+        )));
+    }
+    let first_octet = u8::from_str_radix(parts[0], 16).unwrap_or(1);
+    if first_octet & 0x01 != 0 {
+        return Err(KukuError::InvalidConfig(format!(
+            "Invalid `mac_address` {raw:?}: multicast MAC addresses (odd first octet) cannot be assigned to a NIC"
+        )));
+    }
+    let normalized = parts
+        .into_iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(":");
+    if normalized == "00:00:00:00:00:00" {
+        return Err(KukuError::InvalidConfig(
+            "Invalid `mac_address`: all-zero MAC `00:00:00:00:00:00` is reserved".to_owned(),
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Per-instance device identity, display density, and developer flags persisted under
 /// `data_dir/profiles_vm/<vm-id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +522,10 @@ pub struct VmDeviceProfile {
     pub model: String,
     pub device_code: String,
     pub imei: String,
+    /// Optional spoofed 16-hex `settings get secure android_id` value (empty = guest default).
+    pub android_id: String,
+    /// Optional spoofed unicast Wi-Fi/NIC MAC address `XX:XX:XX:XX:XX:XX` (empty = guest default).
+    pub mac_address: String,
     pub phone_number: String,
     /// `"auto" | "low" | "medium" | "high"`
     pub gpu_tier: String,
@@ -310,6 +553,8 @@ impl Default for VmDeviceProfile {
             model: "MIX Fold 3".to_owned(),
             device_code: "2308CPXD0C".to_owned(),
             imei: generate_luhn_imei(20261123),
+            android_id: String::new(),
+            mac_address: String::new(),
             phone_number: String::new(),
             gpu_tier: "high".to_owned(),
             screen_preset_category: "tablet".to_owned(),
@@ -440,21 +685,65 @@ impl WorkspaceStore {
         data_dir.join("settings.json")
     }
 
-    pub fn load_settings(data_dir: &Path) -> AppSettings {
+    /// Loads and migrates `settings.json`, returning `(settings, migrated)`, or backing up any
+    /// corrupt file to `settings.json.bak.<unix_ms>` before returning
+    /// [`SettingsLoadError::CorruptJson`] (`docs/17` §6.2).
+    pub fn load_settings_checked(
+        data_dir: &Path,
+    ) -> std::result::Result<(AppSettings, bool), SettingsLoadError> {
         let path = Self::settings_path(data_dir);
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((AppSettings::default(), false));
+            }
+            Err(err) => return Err(SettingsLoadError::Io(err.to_string())),
+        };
+
+        match migrate_settings_with_status(&raw) {
+            Ok((settings, migrated)) => Ok((settings, migrated)),
+            Err(SettingsLoadError::CorruptJson { message, .. }) => {
+                let ts = now_unix_ms();
+                let mut bak_path = data_dir.join(format!("settings.json.bak.{ts}"));
+                if bak_path.exists() {
+                    bak_path = data_dir.join(format!(
+                        "settings.json.bak.{ts}.{}",
+                        Uuid::new_v4().simple()
+                    ));
+                }
+                let backup_path = if std::fs::rename(&path, &bak_path).is_ok()
+                    || std::fs::copy(&path, &bak_path).is_ok()
+                {
+                    Some(bak_path)
+                } else {
+                    None
+                };
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = ?backup_path,
+                    error = %message,
+                    "Corrupt settings.json detected; backed up original file"
+                );
+                Err(SettingsLoadError::CorruptJson {
+                    message,
+                    backup_path,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    pub fn load_settings(data_dir: &Path) -> AppSettings {
+        Self::load_settings_checked(data_dir)
+            .map(|(s, _)| s)
             .unwrap_or_default()
     }
 
     pub fn save_settings(data_dir: &Path, settings: &AppSettings) -> Result<()> {
-        std::fs::create_dir_all(data_dir)?;
         let json = serde_json::to_string_pretty(settings).map_err(|err| {
             KukuError::InvalidConfig(format!("Failed to serialize AppSettings: {err}"))
         })?;
-        std::fs::write(Self::settings_path(data_dir), json)?;
-        Ok(())
+        atomic_write(&Self::settings_path(data_dir), json.as_bytes())
     }
 
     pub fn vms_dir(data_dir: &Path) -> PathBuf {
@@ -463,14 +752,11 @@ impl WorkspaceStore {
 
     pub fn save_vm_config(data_dir: &Path, config: &VmConfig) -> Result<()> {
         crate::vm::validate_safe_identifier(config.id.as_str(), "vm_id")?;
-        let dir = Self::vms_dir(data_dir);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}.json", config.id.as_str()));
+        let path = Self::vms_dir(data_dir).join(format!("{}.json", config.id.as_str()));
         let json = serde_json::to_string_pretty(config).map_err(|err| {
             KukuError::InvalidConfig(format!("Failed to serialize VmConfig: {err}"))
         })?;
-        std::fs::write(path, json)?;
-        Ok(())
+        atomic_write(&path, json.as_bytes())
     }
 
     pub fn remove_vm_config(data_dir: &Path, id: &VmId) -> Result<()> {
@@ -754,6 +1040,70 @@ impl WorkspaceStore {
         }
         Ok(())
     }
+
+    /// Directory holding live per-instance [`VmRuntime`] manifests (`data_dir/runtime`).
+    pub fn runtime_dir(data_dir: &Path) -> PathBuf {
+        data_dir.join("runtime")
+    }
+
+    /// Path to a single VM's runtime manifest (`data_dir/runtime/<vm_id>.json`).
+    pub fn runtime_manifest_path(data_dir: &Path, id: &VmId) -> PathBuf {
+        Self::runtime_dir(data_dir).join(format!("{}.json", id.as_str()))
+    }
+
+    /// Atomically persists a [`VmRuntime`] manifest (`docs/17` §ADR-1).
+    pub fn save_vm_runtime(data_dir: &Path, rt: &VmRuntime) -> Result<()> {
+        crate::vm::validate_safe_identifier(rt.vm_id.as_str(), "vm_id")?;
+        let path = Self::runtime_manifest_path(data_dir, &rt.vm_id);
+        let json = serde_json::to_string_pretty(rt).map_err(|err| {
+            KukuError::InvalidConfig(format!("Failed to serialize VmRuntime: {err}"))
+        })?;
+        atomic_write(&path, json.as_bytes())
+    }
+
+    /// Loads a persisted [`VmRuntime`] manifest if present and valid.
+    pub fn load_vm_runtime(data_dir: &Path, id: &VmId) -> Option<VmRuntime> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id").ok()?;
+        let path = Self::runtime_manifest_path(data_dir, id);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<VmRuntime>(&raw).ok())
+    }
+
+    /// Loads all persisted [`VmRuntime`] manifests sorted by `vm_id`.
+    pub fn load_all_vm_runtimes(data_dir: &Path) -> Vec<VmRuntime> {
+        let dir = Self::runtime_dir(data_dir);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut runtimes = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                && let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(rt) = serde_json::from_str::<VmRuntime>(&raw)
+            {
+                runtimes.push(rt);
+            }
+        }
+        runtimes.sort_by(|a, b| a.vm_id.as_str().cmp(b.vm_id.as_str()));
+        runtimes
+    }
+
+    /// Removes a VM's persisted [`VmRuntime`] manifest if it exists.
+    pub fn remove_vm_runtime(data_dir: &Path, id: &VmId) -> Result<()> {
+        crate::vm::validate_safe_identifier(id.as_str(), "vm_id")?;
+        let path = Self::runtime_manifest_path(data_dir, id);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(KukuError::Io(err)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -830,6 +1180,10 @@ mod tests {
             image: ImageSelection::PlayRoot { android_api: 31 },
             graphics: GraphicsMode::KosmicKrisp,
             root_enabled: true,
+            stable_serial: Some(5554),
+            window_mode: crate::integration::WindowMode::Auto,
+            push_dex_readonly: true,
+            root_mode: crate::integration::RootMode::SuOnly,
         };
         WorkspaceStore::save_vm_config(&dir, &cfg).unwrap();
         let loaded_vms = WorkspaceStore::load_all_vm_configs(&dir);
@@ -904,5 +1258,293 @@ mod tests {
         // A missing file is an empty map, not an error.
         let _ = std::fs::remove_dir_all(&dir);
         assert!(WorkspaceStore::load_locations(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_settings_upgrades_v1_partial_and_preserves_unknown_or_future_fields() {
+        // Minimal partial v1 JSON omitting almost all fields (including the original 9 fields).
+        let partial_v1 = r#"{"schema_version": 1, "default_cores": 8, "tos_acknowledged": true, "legacy_extra_key": "ignored"}"#;
+        let migrated = migrate_settings(partial_v1).expect("migrate partial v1");
+        assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(migrated.default_cores, 8);
+        assert!(migrated.tos_acknowledged);
+        assert_eq!(migrated.display_backend, "embedded");
+        assert_eq!(migrated.default_memory_mb, 4096);
+        assert!(migrated.adb_compat_enabled);
+        assert!(!migrated.adb_root_default);
+        assert!(migrated.owner_autostart_gui);
+        assert_eq!(migrated.compat_bin_dir, None);
+
+        // Empty JSON object migrates cleanly to full v2 defaults.
+        let from_empty = migrate_settings("{}").expect("migrate empty object");
+        assert_eq!(from_empty, AppSettings::default());
+
+        // Future schema versions >= 2 are preserved without downgrading.
+        let future = r#"{"schema_version": 5, "adb_root_default": true, "compat_bin_dir": "/tmp/shims"}"#;
+        let from_future = migrate_settings(future).expect("migrate future schema");
+        assert_eq!(from_future.schema_version, 5);
+        assert!(from_future.adb_root_default);
+        assert_eq!(from_future.compat_bin_dir.as_deref(), Some("/tmp/shims"));
+
+        // Non-object JSON roots are rejected as CorruptJson.
+        assert!(matches!(
+            migrate_settings("[1, 2, 3]"),
+            Err(SettingsLoadError::CorruptJson { .. })
+        ));
+        assert!(matches!(
+            migrate_settings("null"),
+            Err(SettingsLoadError::CorruptJson { .. })
+        ));
+    }
+
+    #[test]
+    fn corrupt_settings_json_is_backed_up_and_never_silently_lost() {
+        let dir = std::env::temp_dir().join(format!(
+            "kukuvm-corrupt-settings-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file returns default cleanly without error and migrated == false.
+        assert_eq!(
+            WorkspaceStore::load_settings_checked(&dir).unwrap(),
+            (AppSettings::default(), false)
+        );
+        assert!(
+            !WorkspaceStore::settings_path(&dir).exists(),
+            "missing settings.json load must not create file until explicitly saved or migrated"
+        );
+
+        // Corrupt JSON triggers `.bak.<ts>` backup and returns SettingsLoadError::CorruptJson.
+        let broken_payload = "{ \"schema_version\": 1, \"default_cores\": BROKEN ";
+        std::fs::write(WorkspaceStore::settings_path(&dir), broken_payload).unwrap();
+
+        let err = WorkspaceStore::load_settings_checked(&dir).expect_err("must report corrupt");
+        match err {
+            SettingsLoadError::CorruptJson {
+                message,
+                backup_path,
+            } => {
+                assert!(!message.is_empty());
+                let bak = backup_path.expect("backup path must be recorded");
+                assert!(bak.exists(), "backup file must exist on disk");
+                assert_eq!(std::fs::read_to_string(&bak).unwrap(), broken_payload);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // Source-compatible load_settings also backs up corrupt JSON while returning defaults.
+        let broken_payload_2 = "not json at all";
+        std::fs::write(WorkspaceStore::settings_path(&dir), broken_payload_2).unwrap();
+        let fallback = WorkspaceStore::load_settings(&dir);
+        assert_eq!(fallback, AppSettings::default());
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("settings.json.bak."))
+            })
+            .collect();
+        assert!(
+            backups.len() >= 2,
+            "both corrupt loads must leave backup files, got {}",
+            backups.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrated_v1_settings_persist_once_and_corrupt_backup_is_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "kukuvm-migrate-persist-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Legacy v1 JSON returns Ok((settings, true)) with schema_version == 2 & v2 defaults.
+        let legacy_v1 = r#"{"schema_version":1,"display_backend":"embedded","default_cores":4,"default_memory_mb":4096}"#;
+        std::fs::write(WorkspaceStore::settings_path(&dir), legacy_v1).unwrap();
+
+        let (settings, migrated) =
+            WorkspaceStore::load_settings_checked(&dir).expect("load legacy v1 settings");
+        assert!(migrated, "legacy v1 settings must report migrated == true");
+        assert_eq!(settings.schema_version, 2);
+        assert!(settings.adb_compat_enabled);
+        assert!(!settings.adb_root_default);
+        assert!(settings.owner_autostart_gui);
+        assert_eq!(settings.compat_bin_dir, None);
+
+        // 2) After save_settings, a second load_settings_checked returns migrated == false,
+        //    and on-disk JSON contains schema_version 2 and adb_compat_enabled true.
+        WorkspaceStore::save_settings(&dir, &settings).expect("persist migrated settings");
+        let persisted_raw =
+            std::fs::read_to_string(WorkspaceStore::settings_path(&dir)).unwrap();
+        let persisted_json: serde_json::Value = serde_json::from_str(&persisted_raw).unwrap();
+        assert_eq!(persisted_json["schema_version"], serde_json::json!(2));
+        assert_eq!(persisted_json["adb_compat_enabled"], serde_json::json!(true));
+        assert_eq!(persisted_json["adb_root_default"], serde_json::json!(false));
+        assert_eq!(persisted_json["owner_autostart_gui"], serde_json::json!(true));
+        assert!(persisted_json.get("compat_bin_dir").is_some());
+
+        let (reloaded, reloaded_migrated) =
+            WorkspaceStore::load_settings_checked(&dir).expect("reload persisted v2 settings");
+        assert!(
+            !reloaded_migrated,
+            "persisted v2 settings must report migrated == false on subsequent loads"
+        );
+        assert_eq!(reloaded, settings);
+
+        // 3) Corrupt JSON returns Err(SettingsLoadError::CorruptJson), backs up settings.json.bak.*,
+        //    and must NOT overwrite the corrupt backup.
+        let corrupt_raw = "{ \"schema_version\": 1, \"adb_compat_enabled\": INVALID ";
+        std::fs::write(WorkspaceStore::settings_path(&dir), corrupt_raw).unwrap();
+
+        let err =
+            WorkspaceStore::load_settings_checked(&dir).expect_err("corrupt JSON must fail");
+        let bak_path = match err {
+            SettingsLoadError::CorruptJson {
+                message,
+                backup_path: Some(bak),
+            } => {
+                assert!(!message.is_empty());
+                bak
+            }
+            other => panic!("expected CorruptJson with backup_path, got {other:?}"),
+        };
+        assert!(
+            bak_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("settings.json.bak.")),
+            "backup filename must start with settings.json.bak."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bak_path).unwrap(),
+            corrupt_raw,
+            "corrupt backup must preserve exact corrupt payload"
+        );
+        if WorkspaceStore::settings_path(&dir).exists() {
+            assert_eq!(
+                std::fs::read_to_string(WorkspaceStore::settings_path(&dir)).unwrap(),
+                corrupt_raw,
+                "corrupt settings.json must never be silently overwritten with defaults"
+            );
+        }
+
+        // A subsequent corrupt load must create a distinct backup and never overwrite the first.
+        let corrupt_raw_second = "[corrupt-array-root]";
+        std::fs::write(WorkspaceStore::settings_path(&dir), corrupt_raw_second).unwrap();
+        let err_second = WorkspaceStore::load_settings_checked(&dir)
+            .expect_err("non-object root must fail as CorruptJson");
+        match err_second {
+            SettingsLoadError::CorruptJson {
+                backup_path: Some(bak_second),
+                ..
+            } => {
+                assert_ne!(bak_second, bak_path);
+                assert_eq!(
+                    std::fs::read_to_string(&bak_second).unwrap(),
+                    corrupt_raw_second
+                );
+            }
+            other => panic!("expected CorruptJson with backup_path, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&bak_path).unwrap(),
+            corrupt_raw,
+            "earlier corrupt backup must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_and_vm_runtime_manifest_roundtrip() {
+        use crate::integration::{DisplayMode, OwnerKind, RootMode, VmCapabilities, WindowMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kukuvm-runtime-store-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let custom_file = dir.join("nested").join("state.json");
+        atomic_write(&custom_file, b"{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&custom_file).unwrap(), "{\"v\":1}");
+        atomic_write(&custom_file, b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&custom_file).unwrap(), "{\"v\":2}");
+        // Ensure no leftover `.tmp.` sibling files remain.
+        let leftover_tmps = std::fs::read_dir(custom_file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.contains(".tmp.")))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+
+        let rt_b = VmRuntime {
+            vm_id: VmId::from("vm-b"),
+            owner_pid: 9001,
+            owner_kind: OwnerKind::Headless,
+            serial: Some("emulator-5556".to_owned()),
+            console_port: Some(5556),
+            adb_port: Some(5557),
+            grpc_port: Some(8557),
+            qmp_socket: Some("/tmp/vm-b.qmp".to_owned()),
+            iosurface_socket: Some("/tmp/vm-b.iosurface".to_owned()),
+            qemu_pid: Some(9010),
+            started_at_ms: 100_000,
+            heartbeat_ms: 103_000,
+            display: DisplayMode::Headless,
+            window_hidden: false,
+            root_mode: RootMode::AdbdRoot,
+            capabilities: Some(VmCapabilities {
+                adb: true,
+                su: true,
+                adb_root: true,
+                root_mode: RootMode::AdbdRoot,
+                ptrace_ok: Some(true),
+                selinux: Some("Enforcing".to_owned()),
+                dynamic_code_loading: true,
+                injection_ok: Some(true),
+                reason: None,
+                window: WindowMode::Hidden,
+                android_api: 35,
+                abi: Some("arm64-v8a".to_owned()),
+            }),
+            capabilities_cached_at_ms: Some(102_000),
+        };
+        let rt_a = VmRuntime {
+            vm_id: VmId::from("vm-a"),
+            serial: Some("emulator-5554".to_owned()),
+            console_port: Some(5554),
+            adb_port: Some(5555),
+            ..rt_b.clone()
+        };
+
+        WorkspaceStore::save_vm_runtime(&dir, &rt_b).unwrap();
+        WorkspaceStore::save_vm_runtime(&dir, &rt_a).unwrap();
+
+        assert_eq!(
+            WorkspaceStore::load_vm_runtime(&dir, &VmId::from("vm-a")),
+            Some(rt_a.clone())
+        );
+        let all = WorkspaceStore::load_all_vm_runtimes(&dir);
+        assert_eq!(all, vec![rt_a.clone(), rt_b.clone()]);
+
+        WorkspaceStore::remove_vm_runtime(&dir, &VmId::from("vm-a")).unwrap();
+        // Removing twice is idempotent.
+        WorkspaceStore::remove_vm_runtime(&dir, &VmId::from("vm-a")).unwrap();
+        assert_eq!(WorkspaceStore::load_vm_runtime(&dir, &VmId::from("vm-a")), None);
+        assert_eq!(WorkspaceStore::load_all_vm_runtimes(&dir), vec![rt_b]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

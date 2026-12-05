@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{KukuError, Result};
+use crate::integration::{ADB_CONSOLE_PORT_MAX, ADB_CONSOLE_PORT_MIN, RootMode, WindowMode};
+
+fn default_true_bool() -> bool {
+    true
+}
 
 /// Minimum allowed vCPU cores per VM instance.
 pub const MIN_CORES: u8 = 4;
@@ -121,6 +126,19 @@ pub struct VmConfig {
     /// Whether Magisk root via `rootAVD` ramdisk patching is enabled.
     /// Supported on `ImageSelection::PlayRoot` and on `ImageSelection::PureAosp` for API 29+.
     pub root_enabled: bool,
+    /// Optional pinned Android Emulator console port (`5554..=5682`, even; `adb` listens on `port + 1`).
+    /// `None` uses sticky historical port allocation (`docs/17` §ADR-2).
+    #[serde(default)]
+    pub stable_serial: Option<u16>,
+    /// Host window visibility policy (`Auto` / `Visible` / `Hidden`; `docs/17` §ADR-4).
+    #[serde(default)]
+    pub window_mode: WindowMode,
+    /// Automatically sets pushed `.dex`/`.apk`/`.jar` files to read-only `0444` for Android 14+ ART (`docs/17` §ADR-5).
+    #[serde(default = "default_true_bool")]
+    pub push_dex_readonly: bool,
+    /// Per-instance root exposure policy (`SuOnly` default / `AdbdRoot` / `Auto`; `docs/17` §ADR-3).
+    #[serde(default)]
+    pub root_mode: RootMode,
 }
 
 /// Validates an identifier used as a filename stem or VM ID against path traversal and control bytes.
@@ -196,6 +214,24 @@ impl VmConfig {
                     "Android API {android_api} is not supported by rootAVD ramdisk patching (minimum supported is API {MIN_ROOTAVD_ANDROID_API})"
                 )));
             }
+
+        if let Some(port) = self.stable_serial
+            && (!(ADB_CONSOLE_PORT_MIN..=ADB_CONSOLE_PORT_MAX).contains(&port)
+                || !port.is_multiple_of(2))
+        {
+            return Err(KukuError::InvalidConfig(format!(
+                "stable_serial must be an even console port in {ADB_CONSOLE_PORT_MIN}..={ADB_CONSOLE_PORT_MAX}, got {port}"
+            )));
+        }
+
+        if matches!(self.image, ImageSelection::PlayRoot { .. })
+            && !self.root_enabled
+            && self.root_mode == RootMode::AdbdRoot
+        {
+            return Err(KukuError::RootIncompatible(
+                "PlayRoot images require root_enabled=true when root_mode is adbd_root".to_owned(),
+            ));
+        }
 
         Ok(())
     }
@@ -307,6 +343,16 @@ pub struct VmSummary {
     /// Unix timestamp in milliseconds when the VM entered running state (`None` when stopped).
     #[serde(default)]
     pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub stable_serial: Option<u16>,
+    #[serde(default)]
+    pub window_mode: WindowMode,
+    #[serde(default = "default_true_bool")]
+    pub push_dex_readonly: bool,
+    #[serde(default)]
+    pub root_mode: RootMode,
+    #[serde(default)]
+    pub is_adopted: bool,
 }
 
 impl VmSummary {
@@ -325,6 +371,11 @@ impl VmSummary {
             // Effective frame cap; filled in by `VmManager::list` (`docs/03` G1).
             frame_cap: None,
             started_at_ms: None,
+            stable_serial: cfg.stable_serial,
+            window_mode: cfg.window_mode,
+            push_dex_readonly: cfg.push_dex_readonly,
+            root_mode: cfg.root_mode,
+            is_adopted: false,
         }
     }
 }
@@ -349,6 +400,21 @@ pub struct VmConfigPatch {
     pub refresh_rate: Option<u32>,
     /// New Magisk root intent.
     pub root_enabled: Option<bool>,
+    /// New pinned Android Emulator console port (`5554..=5682`, even; `Some(0)` clears it).
+    #[serde(default)]
+    pub stable_serial: Option<u16>,
+    /// Explicitly clears `stable_serial` back to `None` (automatic sticky port).
+    #[serde(default)]
+    pub clear_stable_serial: bool,
+    /// New host window visibility mode.
+    #[serde(default)]
+    pub window_mode: Option<WindowMode>,
+    /// New Android 14+ read-only dex push policy.
+    #[serde(default)]
+    pub push_dex_readonly: Option<bool>,
+    /// New per-instance root mode (`SuOnly` / `AdbdRoot` / `Auto`).
+    #[serde(default)]
+    pub root_mode: Option<RootMode>,
 }
 
 impl VmConfigPatch {
@@ -360,6 +426,11 @@ impl VmConfigPatch {
             && self.resolution.is_none()
             && self.refresh_rate.is_none()
             && self.root_enabled.is_none()
+            && self.stable_serial.is_none()
+            && !self.clear_stable_serial
+            && self.window_mode.is_none()
+            && self.push_dex_readonly.is_none()
+            && self.root_mode.is_none()
     }
 
     /// Returns a patched copy of `cfg`.
@@ -386,6 +457,20 @@ impl VmConfigPatch {
         if let Some(root_enabled) = self.root_enabled {
             next.root_enabled = root_enabled;
         }
+        if self.clear_stable_serial || self.stable_serial == Some(0) {
+            next.stable_serial = None;
+        } else if let Some(port) = self.stable_serial {
+            next.stable_serial = Some(port);
+        }
+        if let Some(window_mode) = self.window_mode {
+            next.window_mode = window_mode;
+        }
+        if let Some(push_dex_readonly) = self.push_dex_readonly {
+            next.push_dex_readonly = push_dex_readonly;
+        }
+        if let Some(root_mode) = self.root_mode {
+            next.root_mode = root_mode;
+        }
         next
     }
 }
@@ -405,6 +490,10 @@ mod tests {
             image: ImageSelection::PlayRoot { android_api: 35 },
             graphics: GraphicsMode::KosmicKrisp,
             root_enabled: true,
+            stable_serial: None,
+            window_mode: WindowMode::Auto,
+            push_dex_readonly: true,
+            root_mode: RootMode::SuOnly,
         }
     }
 
@@ -460,5 +549,92 @@ mod tests {
         cfg.image = ImageSelection::PlayRoot { android_api: 28 };
         let err = cfg.validate().unwrap_err();
         assert!(matches!(err, KukuError::RootIncompatible(_)));
+    }
+
+    #[test]
+    fn stable_serial_accepts_even_console_ports_and_rejects_odd_or_out_of_bounds() {
+        let mut cfg = sample_valid_config();
+        for valid in [5554u16, 5556, 5584, 5682] {
+            cfg.stable_serial = Some(valid);
+            assert!(cfg.validate().is_ok(), "port {valid} must be valid");
+        }
+
+        for invalid in [0u16, 1024, 5552, 5555, 5557, 5683, 5684, 65534] {
+            cfg.stable_serial = Some(invalid);
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                matches!(err, KukuError::InvalidConfig(_)),
+                "port {invalid} must fail with InvalidConfig, got {err:?}"
+            );
+            assert_eq!(err.error_code(), "invalid_config");
+        }
+    }
+
+    #[test]
+    fn play_root_requires_root_enabled_when_root_mode_is_adbd_root() {
+        let mut cfg = sample_valid_config();
+        cfg.image = ImageSelection::PlayRoot { android_api: 35 };
+        cfg.root_enabled = false;
+        cfg.root_mode = RootMode::AdbdRoot;
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, KukuError::RootIncompatible(_)));
+        assert_eq!(err.error_code(), "root_incompatible");
+
+        // Enabling Magisk root makes AdbdRoot valid on PlayRoot.
+        cfg.root_enabled = true;
+        assert!(cfg.validate().is_ok());
+
+        // PureAosp userdebug supports native adb root even without Magisk ramdisk patching.
+        cfg.image = ImageSelection::PureAosp { android_api: 35 };
+        cfg.root_enabled = false;
+        cfg.root_mode = RootMode::AdbdRoot;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_vm_config_deserializes_new_fields_with_safe_defaults_and_patch_roundtrips() {
+        let legacy_json = r#"{
+            "id": "vm-legacy-1",
+            "name": "Legacy",
+            "cores": 4,
+            "memory_mb": 4096,
+            "resolution": [1920, 1080],
+            "refresh_rate": 60,
+            "image": { "strategy": "play_root", "android_api": 35 },
+            "graphics": "kosmic_krisp",
+            "root_enabled": true
+        }"#;
+        let cfg: VmConfig = serde_json::from_str(legacy_json).expect("deserialize legacy VmConfig");
+        assert_eq!(cfg.stable_serial, None);
+        assert_eq!(cfg.window_mode, WindowMode::Auto);
+        assert!(cfg.push_dex_readonly);
+        assert_eq!(cfg.root_mode, RootMode::SuOnly);
+
+        let patch = VmConfigPatch {
+            stable_serial: Some(5556),
+            window_mode: Some(WindowMode::Hidden),
+            push_dex_readonly: Some(false),
+            root_mode: Some(RootMode::AdbdRoot),
+            ..Default::default()
+        };
+        assert!(!patch.is_empty());
+        let patched = patch.apply_to(&cfg);
+        assert_eq!(patched.stable_serial, Some(5556));
+        assert_eq!(patched.window_mode, WindowMode::Hidden);
+        assert!(!patched.push_dex_readonly);
+        assert_eq!(patched.root_mode, RootMode::AdbdRoot);
+
+        let clear_patch = VmConfigPatch {
+            clear_stable_serial: true,
+            ..Default::default()
+        };
+        assert!(!clear_patch.is_empty());
+        assert_eq!(clear_patch.apply_to(&patched).stable_serial, None);
+
+        let zero_patch = VmConfigPatch {
+            stable_serial: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero_patch.apply_to(&patched).stable_serial, None);
     }
 }

@@ -25,7 +25,12 @@ pub use input::{
     InputDomainEvent, JitterConfig, JitterRng, KeyBindingEntry, KeymapProfile, TouchSlotCommand,
     scale_touch_coordinate,
 };
-pub use integration::{ADB_CONSOLE_PORT_BASE, ADB_LOOPBACK_HOST, AdbEndpoint, RootStatus};
+pub use integration::{
+    ADB_CONSOLE_PORT_BASE, ADB_CONSOLE_PORT_MAX, ADB_CONSOLE_PORT_MIN, ADB_LOOPBACK_HOST,
+    AdbEndpoint, AdbRootFailure, DisplayMode, DoctorCheck, DoctorReport, OwnerKind,
+    OwnerStatusReport, RUNTIME_HEARTBEAT_TIMEOUT_MS, RootMode, RootStatus, VmCapabilities,
+    VmRuntime, WindowMode,
+};
 pub use keymap::{
     AppliedProfile, BUILTIN_PROFILES, BuiltinProfileInfo, ProfileImportOutcome,
     apply_builtin_profile, builtin_profile, builtin_profile_info, import_profile_file,
@@ -50,9 +55,10 @@ pub use screen_record::{
     RecordingOptions, RecordingPlan, is_playable_mp4,
 };
 pub use storage::{
-    AppSettings, SyncGroup, TRASH_RETENTION_DAYS, TRASH_RETENTION_MS, TrashedVmRecord,
-    VmDeviceProfile, VmGroup, WorkspaceStore, detect_os_locale_tag, generate_luhn_imei,
-    now_unix_ms,
+    AppSettings, SETTINGS_SCHEMA_VERSION, SettingsLoadError, SyncGroup, TRASH_RETENTION_DAYS,
+    TRASH_RETENTION_MS, TrashedVmRecord, VmDeviceProfile, VmGroup, WorkspaceStore, atomic_write,
+    detect_os_locale_tag, generate_luhn_imei, migrate_settings, normalize_android_id,
+    normalize_mac_address, now_unix_ms,
 };
 pub use vm::{
     DEFAULT_REFRESH_RATE, DEFAULT_RESOLUTION, GraphicsMode, ImageSelection, MAX_CORES,

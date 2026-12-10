@@ -7,7 +7,7 @@ license = "Apache-2.0"
 authors = ["KuKuVM Contributors"]
 repository = "https://github.com/kukuvm/kuku-core"
 homepage = "https://remote.kukuvm.com"
-description = "KuKuVM domain core: VM configuration, lifecycle state machine, and image policy"
+description = "Normalized multi-touch slots, keymap profiles, macro playback, and input domain models for the KuKu ecosystem"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

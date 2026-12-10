@@ -482,7 +482,7 @@ mod tests {
         let dir = temp_dir("apply");
         let applied = apply_builtin_profile(&dir, "moba", "com.tencent.tmgp.sgame").unwrap();
         assert_eq!(applied.profile.bindings.len(), 4);
-        assert!(applied.path.ends_with("profiles/com.tencent.tmgp.sgame.json"));
+        assert!(std::path::Path::new(&applied.path).ends_with("profiles/com.tencent.tmgp.sgame.json"));
         assert!(std::path::Path::new(&applied.path).exists());
 
         // It is immediately loadable back through the existing per-package store.
@@ -543,7 +543,7 @@ mod tests {
 
         // Importing into the workspace directory makes it immediately usable.
         let applied = import_profile_file(&dir, &target).unwrap();
-        assert!(applied.path.ends_with("profiles/com.tencent.tmgp.pubgmhd.json"));
+        assert!(std::path::Path::new(&applied.path).ends_with("profiles/com.tencent.tmgp.pubgmhd.json"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

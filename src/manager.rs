@@ -145,6 +145,22 @@ pub trait VmInstanceControl: Send + Sync {
         None
     }
 
+    /// Writes UTF-8 plain text into the guest Android system clipboard via `EmulatorController/setClipboard`.
+    fn set_clipboard(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Reads UTF-8 plain text from the guest Android system clipboard via `EmulatorController/getClipboard`.
+    fn get_clipboard(&mut self) -> Result<String> {
+        Ok(String::new())
+    }
+
+    /// Writes UTF-8 text into the guest clipboard and dispatches a native hardware paste keystroke
+    /// (`Ctrl+V` over gRPC Evdev, 0% `adb shell input`).
+    fn paste_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.set_clipboard(text)
+    }
+
     /// Gracefully stops the VM via QMP `quit` and terminates the child process if needed.
     fn shutdown(&mut self) -> Result<()>;
 }
@@ -200,6 +216,18 @@ impl VmHandle {
 
     pub fn send_key(&mut self, key: &str, event_type: u8) -> Result<()> {
         self.control.send_key(key, event_type)
+    }
+
+    pub fn set_clipboard(&mut self, text: &str) -> Result<()> {
+        self.control.set_clipboard(text)
+    }
+
+    pub fn get_clipboard(&mut self) -> Result<String> {
+        self.control.get_clipboard()
+    }
+
+    pub fn paste_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.control.paste_clipboard_text(text)
     }
 
     pub fn set_rotation(&mut self, degrees: f32) -> Result<()> {
@@ -922,6 +950,32 @@ impl VmManager {
         Ok(dispatched)
     }
 
+    /// Broadcasts a clipboard paste action originating on `source_id` across running `SyncGroup` targets.
+    pub fn broadcast_paste_from(&self, source_id: &VmId, text: &str) -> Result<usize> {
+        let (_, targets) = self.collect_broadcast_targets(source_id)?;
+        let mut dispatched = 0usize;
+        let mut first_err: Option<KukuError> = None;
+        for (id, _) in targets {
+            if let Ok(handle_arc) = self.get_handle(&id)
+                && let Ok(mut handle) = handle_arc.lock()
+            {
+                if let Err(err) = handle.paste_clipboard_text(text) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                } else {
+                    dispatched += 1;
+                }
+            }
+        }
+        if dispatched == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        Ok(dispatched)
+    }
+
     /// Broadcasts a navigation/keyboard key across all running VM instances when the L2 Synchronizer is active.
     pub fn broadcast_key(&self, key: &str, event_type: u8) -> Result<usize> {
         let running_ids: Vec<VmId> = {
@@ -1175,6 +1229,33 @@ impl VmManager {
             .lock()
             .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
         handle.send_key(key, event_type)
+    }
+
+    /// Writes UTF-8 plain text into the guest Android system clipboard without pressing paste.
+    pub fn set_clipboard(&self, id: &VmId, text: &str) -> Result<()> {
+        let handle_arc = self.get_handle(id)?;
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
+        handle.set_clipboard(text)
+    }
+
+    /// Reads UTF-8 plain text from the guest Android system clipboard.
+    pub fn get_clipboard(&self, id: &VmId) -> Result<String> {
+        let handle_arc = self.get_handle(id)?;
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
+        handle.get_clipboard()
+    }
+
+    /// Writes UTF-8 plain text into the guest clipboard and dispatches hardware `Ctrl+V` paste.
+    pub fn paste_text(&self, id: &VmId, text: &str) -> Result<()> {
+        let handle_arc = self.get_handle(id)?;
+        let mut handle = handle_arc
+            .lock()
+            .map_err(|_| KukuError::Backend("VmHandle Mutex poisoned".to_owned()))?;
+        handle.paste_clipboard_text(text)
     }
 
     /// Rotates a running VM display orientation (`degrees`: `0.0`, `90.0`, `180.0`, `270.0`).
@@ -1570,24 +1651,30 @@ impl VmManager {
     /// Returns a summary list of all registered VMs sorted by name.
     pub fn list(&self) -> Vec<VmSummary> {
         let primary = self.primary_id();
-        let instances = self
-            .instances
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut summaries: Vec<VmSummary> = instances
-            .values()
-            .map(|vm| {
-                let is_primary = primary.as_ref() == Some(&vm.config.id);
-                let mut summary =
-                    VmSummary::from_config_and_status(&vm.config, vm.status.clone(), is_primary);
-                summary.started_at_ms = vm.started_at_ms;
-                summary.is_adopted = vm.is_adopted;
-                summary
-            })
-            .collect();
+        let mut summaries: Vec<VmSummary> = {
+            let instances = self
+                .instances
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            instances
+                .values()
+                .map(|vm| {
+                    let is_primary = primary.as_ref() == Some(&vm.config.id);
+                    let mut summary =
+                        VmSummary::from_config_and_status(&vm.config, vm.status.clone(), is_primary);
+                    summary.started_at_ms = vm.started_at_ms;
+                    summary.is_adopted = vm.is_adopted;
+                    summary
+                })
+                .collect()
+        };
         summaries.sort_by(|a, b| a.name.cmp(&b.name));
         for summary in &mut summaries {
             summary.frame_cap = self.frame_cap(&summary.id);
+            if let Some(ep) = self.adb_endpoint(&summary.id) {
+                summary.adb_port = Some(ep.port);
+                summary.adb_serial = Some(ep.serial);
+            }
         }
         summaries
     }

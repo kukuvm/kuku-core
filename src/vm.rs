@@ -353,6 +353,15 @@ pub struct VmSummary {
     pub root_mode: RootMode,
     #[serde(default)]
     pub is_adopted: bool,
+    /// Live loopback ADB TCP port (`5555`, `5557`, ...) when the VM is running.
+    #[serde(default)]
+    pub adb_port: Option<u16>,
+    /// Live Emulator ADB device serial (`"emulator-5554"`, `"emulator-5556"`, ...) when running.
+    #[serde(default)]
+    pub adb_serial: Option<String>,
+    /// Live opt-in LAN ADB TCP forwarder port (`0.0.0.0:<lan_adb_port>`) when `lan_adb_enabled` is active.
+    #[serde(default)]
+    pub lan_adb_port: Option<u16>,
 }
 
 impl VmSummary {
@@ -376,6 +385,9 @@ impl VmSummary {
             push_dex_readonly: cfg.push_dex_readonly,
             root_mode: cfg.root_mode,
             is_adopted: false,
+            adb_port: None,
+            adb_serial: None,
+            lan_adb_port: None,
         }
     }
 }

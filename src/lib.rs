@@ -55,10 +55,11 @@ pub use screen_record::{
     RecordingOptions, RecordingPlan, is_playable_mp4,
 };
 pub use storage::{
-    AppSettings, SETTINGS_SCHEMA_VERSION, SettingsLoadError, SyncGroup, TRASH_RETENTION_DAYS,
-    TRASH_RETENTION_MS, TrashedVmRecord, VmDeviceProfile, VmGroup, WorkspaceStore, atomic_write,
-    detect_os_locale_tag, generate_luhn_imei, migrate_settings, normalize_android_id,
-    normalize_mac_address, now_unix_ms,
+    AppSettings, DEFAULT_LAN_ADB_PORT_OFFSET, ProxyConfig, ProxyProtocol, SETTINGS_SCHEMA_VERSION,
+    SettingsLoadError, SyncGroup, TRASH_RETENTION_DAYS, TRASH_RETENTION_MS, TrashedVmRecord,
+    VmDeviceProfile, VmGroup, WorkspaceStore, atomic_write, detect_os_locale_tag,
+    generate_luhn_imei, migrate_settings, normalize_android_id, normalize_mac_address,
+    now_unix_ms,
 };
 pub use vm::{
     DEFAULT_REFRESH_RATE, DEFAULT_RESOLUTION, GraphicsMode, ImageSelection, MAX_CORES,

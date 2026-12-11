@@ -65,6 +65,99 @@ fn default_remote_port() -> u16 {
     17582
 }
 
+/// Default port offset added to a running VM's loopback ADB port (`5555 -> 15555`, `5557 -> 15557`)
+/// when opt-in LAN/remote ADB forwarding (`lan_adb_enabled = true`) is turned on.
+pub const DEFAULT_LAN_ADB_PORT_OFFSET: u16 = 10_000;
+
+fn default_lan_adb_port_offset() -> u16 {
+    DEFAULT_LAN_ADB_PORT_OFFSET
+}
+
+/// Upstream proxy protocol forwarded for guest Android network traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+    #[default]
+    Socks5,
+    Http,
+}
+
+impl ProxyProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// Global upstream SOCKS5 / HTTP proxy configuration for guest VM traffic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub protocol: ProxyProtocol,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl ProxyConfig {
+    /// Returns `true` when proxy forwarding is enabled and has a non-empty host + port.
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty() && self.port > 0
+    }
+
+    /// Validates proxy fields against malformed hosts, zero ports, and control characters.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let host = self.host.trim();
+        if host.is_empty() || host.len() > 255 {
+            return Err(KukuError::InvalidConfig(
+                "Proxy host must be 1..=255 characters when proxy is enabled".to_owned(),
+            ));
+        }
+        if host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@'))
+        {
+            return Err(KukuError::InvalidConfig(format!(
+                "Proxy host contains invalid characters: {host:?}"
+            )));
+        }
+        if self.port == 0 {
+            return Err(KukuError::InvalidConfig(
+                "Proxy port must be between 1 and 65535 when proxy is enabled".to_owned(),
+            ));
+        }
+        if let Some(ref user) = self.username
+            && (user.len() > 255 || user.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(KukuError::InvalidConfig(
+                "Proxy username must not exceed 255 bytes or contain control characters"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref pass) = self.password
+            && (pass.len() > 255 || pass.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(KukuError::InvalidConfig(
+                "Proxy password must not exceed 255 bytes or contain control characters"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Detects the host OS preferred language tag (`AppleLanguages` / `AppleLocale` on macOS,
 /// or `LC_ALL` / `LANG`), falling back cleanly to `"en-US"`.
 pub fn detect_os_locale_tag() -> String {
@@ -258,6 +351,15 @@ pub struct AppSettings {
     /// Optional custom directory where `kukuvm-mumu` / `kukuvm-adb` PATH shims were installed.
     #[serde(default)]
     pub compat_bin_dir: Option<String>,
+    /// Upstream SOCKS5 / HTTP proxy configuration bridged cleanly via a loopback HTTP/CONNECT proxy.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    /// Opt-in LAN/remote ADB TCP forwarder (`0.0.0.0:<adb_port + lan_adb_port_offset> -> 127.0.0.1:<adb_port>`, default: false).
+    #[serde(default)]
+    pub lan_adb_enabled: bool,
+    /// Port offset added to each running VM's loopback ADB port for LAN listening (`default: 10000`, e.g. `5555 -> 15555`).
+    #[serde(default = "default_lan_adb_port_offset")]
+    pub lan_adb_port_offset: u16,
 }
 
 impl Default for AppSettings {
@@ -303,6 +405,9 @@ impl Default for AppSettings {
             adb_root_default: false,
             owner_autostart_gui: true,
             compat_bin_dir: None,
+            proxy: ProxyConfig::default(),
+            lan_adb_enabled: false,
+            lan_adb_port_offset: DEFAULT_LAN_ADB_PORT_OFFSET,
         }
     }
 }

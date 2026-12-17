@@ -161,6 +161,14 @@ pub trait VmInstanceControl: Send + Sync {
         self.set_clipboard(text)
     }
 
+    /// Non-blocking liveness probe checking whether the underlying VM process is still alive.
+    ///
+    /// Implementations backed by an OS child process should call `child.try_wait()` (or PID probe
+    /// for adopted instances) without blocking on I/O or waiting for process exit.
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+
     /// Gracefully stops the VM via QMP `quit` and terminates the child process if needed.
     fn shutdown(&mut self) -> Result<()>;
 }
@@ -275,6 +283,11 @@ impl VmHandle {
     /// Stores the logical frame cap for this handle.
     pub fn set_frame_cap(&mut self, cap: Option<u32>) {
         self.frame_cap = cap;
+    }
+
+    /// Non-blocking liveness probe delegated to the underlying [`VmInstanceControl`].
+    pub fn is_alive(&mut self) -> bool {
+        self.control.is_alive()
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -497,6 +510,7 @@ impl VmManager {
     /// Enforces Hypervisor address space and memory admission limits, starts a registered VM instance,
     /// and stores its per-instance `Arc<Mutex<VmHandle>>`.
     pub fn start(&self, id: &VmId) -> Result<()> {
+        self.reap_exited_instances();
         let config_snapshot = {
             let mut instances = self
                 .instances
@@ -1648,8 +1662,119 @@ impl VmManager {
         ids.iter().map(|id| (id.clone(), self.remove(id))).collect()
     }
 
+    /// Probes all active `VmHandle`s with non-blocking `is_alive()` checks and reaps any whose
+    /// underlying QEMU/emulator process has exited unexpectedly.
+    ///
+    /// Lock ordering (`docs/06-MULTI-INSTANCE-MODEL.md`):
+    /// - Snapshots `(VmId, Arc<Mutex<VmHandle>>)` under a brief `handles` read lock, then drops it.
+    /// - Probes each handle using `try_lock()` so slow QMP/gRPC I/O on one VM never stalls other
+    ///   callers (`list()`, telemetry polling, or hot frame reads).
+    /// - Removes dead handles using `Arc::ptr_eq` to prevent ABA races with concurrent `stop`/`start`,
+    ///   invokes `shutdown()` for resource cleanup, resets `ManagedVm` to `VmStatus::Stopped`
+    ///   (releasing Hypervisor admission capacity), and clears per-instance runtime focus state.
+    pub fn reap_exited_instances(&self) -> Vec<VmId> {
+        let snapshot: Vec<(VmId, Arc<Mutex<VmHandle>>)> = {
+            let handles = self.handles.read().unwrap_or_else(|e| e.into_inner());
+            if handles.is_empty() {
+                return Vec::new();
+            }
+            handles
+                .iter()
+                .map(|(id, arc)| (id.clone(), Arc::clone(arc)))
+                .collect()
+        };
+
+        let mut dead_candidates: Vec<(VmId, Arc<Mutex<VmHandle>>)> = Vec::new();
+        for (id, arc) in snapshot {
+            let is_dead = arc.try_lock().is_ok_and(|mut guard| !guard.is_alive());
+            if is_dead {
+                dead_candidates.push((id, arc));
+            }
+        }
+        if dead_candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut removed_handles: Vec<(VmId, Arc<Mutex<VmHandle>>)> =
+            Vec::with_capacity(dead_candidates.len());
+        {
+            let mut handles = self.handles.write().unwrap_or_else(|e| e.into_inner());
+            for (id, dead_arc) in dead_candidates {
+                let same_handle = handles
+                    .get(&id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &dead_arc));
+                if same_handle && let Some(arc) = handles.remove(&id) {
+                    removed_handles.push((id, arc));
+                }
+            }
+        }
+        if removed_handles.is_empty() {
+            return Vec::new();
+        }
+
+        for (id, dead_arc) in &removed_handles {
+            if let Ok(mut guard) = dead_arc.lock()
+                && let Err(err) = guard.shutdown()
+            {
+                tracing::warn!(
+                    vm_id = %id,
+                    error = %err,
+                    "Cleanup shutdown() for exited VM handle returned error"
+                );
+            }
+        }
+
+        let reaped_ids: Vec<VmId> = removed_handles.into_iter().map(|(id, _)| id).collect();
+
+        {
+            let mut instances = self.instances.write().unwrap_or_else(|e| e.into_inner());
+            for id in &reaped_ids {
+                if let Some(vm) = instances.get_mut(id) {
+                    if matches!(
+                        vm.status,
+                        VmStatus::Running | VmStatus::Starting | VmStatus::Stopping
+                    ) {
+                        vm.status = VmStatus::Stopped;
+                    }
+                    vm.started_at_ms = None;
+                    vm.is_adopted = false;
+                }
+            }
+        }
+
+        {
+            let mut runtime = self
+                .instance_runtime
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &reaped_ids {
+                if let Some(rt) = runtime.get_mut(id) {
+                    rt.focus = FocusState::Focused;
+                }
+            }
+        }
+
+        for id in &reaped_ids {
+            tracing::warn!(
+                vm_id = %id,
+                "Reaped exited VM process; reset status to Stopped and released admission slot"
+            );
+        }
+
+        reaped_ids
+    }
+
+    /// Returns the current lifecycle status of a registered VM, if present.
+    pub fn status(&self, id: &VmId) -> Option<VmStatus> {
+        self.instances
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).map(|vm| vm.status.clone()))
+    }
+
     /// Returns a summary list of all registered VMs sorted by name.
     pub fn list(&self) -> Vec<VmSummary> {
+        self.reap_exited_instances();
         let primary = self.primary_id();
         let mut summaries: Vec<VmSummary> = {
             let instances = self
@@ -2678,5 +2803,197 @@ mod tests {
         min_mgr.create(test_config("vm-adopt-1")).unwrap();
         let err = min_mgr.adopt(&rt1).unwrap_err();
         assert!(matches!(err, KukuError::Backend(_)));
+    }
+
+    #[test]
+    fn reap_exited_instances_transitions_crashed_vm_to_stopped_and_releases_admission() {
+        struct CrashableControl {
+            alive: Arc<AtomicBool>,
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl VmInstanceControl for CrashableControl {
+            fn send_touch(&mut self, _x: u32, _y: u32, _pressure: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_alive(&mut self) -> bool {
+                self.alive.load(Ordering::SeqCst)
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct CrashableLauncher {
+            alive_by_id: Arc<Mutex<HashMap<VmId, Arc<AtomicBool>>>>,
+            shutdown_by_id: Arc<Mutex<HashMap<VmId, Arc<AtomicBool>>>>,
+        }
+        impl VmLauncher for CrashableLauncher {
+            fn launch(&self, config: &VmConfig) -> Result<VmHandle> {
+                let alive = Arc::new(AtomicBool::new(true));
+                let shutdown_called = Arc::new(AtomicBool::new(false));
+                self.alive_by_id
+                    .lock()
+                    .unwrap()
+                    .insert(config.id.clone(), Arc::clone(&alive));
+                self.shutdown_by_id
+                    .lock()
+                    .unwrap()
+                    .insert(config.id.clone(), Arc::clone(&shutdown_called));
+                Ok(VmHandle::new(
+                    config.id.clone(),
+                    Some(4242),
+                    format!("/tmp/{}.qmp", config.id),
+                    Box::new(CrashableControl {
+                        alive,
+                        shutdown_called,
+                    }),
+                ))
+            }
+        }
+
+        let alive_by_id = Arc::new(Mutex::new(HashMap::new()));
+        let shutdown_by_id = Arc::new(Mutex::new(HashMap::new()));
+        let policy = HostAdmissionPolicy {
+            max_hv_address_spaces: 1,
+            max_total_memory_mb: 4096,
+        };
+        let mgr = VmManager::with_launcher_and_admission(
+            Box::new(CrashableLauncher {
+                alive_by_id: Arc::clone(&alive_by_id),
+                shutdown_by_id: Arc::clone(&shutdown_by_id),
+            }),
+            policy,
+        );
+
+        let id1 = mgr
+            .create(test_config_with_res("vm-crash-1", (1920, 1080), 4096))
+            .unwrap();
+        let id2 = mgr
+            .create(test_config_with_res("vm-crash-2", (1920, 1080), 2048))
+            .unwrap();
+
+        mgr.start(&id1).unwrap();
+        mgr.set_focus_state(&id1, FocusState::Background).unwrap();
+        assert_eq!(mgr.focus_state(&id1), FocusState::Background);
+        assert_eq!(mgr.get_pid(&id1), Some(4242));
+        assert_eq!(mgr.admission_snapshot().active_vms, 1);
+        assert_eq!(mgr.admission_snapshot().allocated_memory_mb, 4096);
+
+        // Admission limit blocks starting vm-2 while vm-1 is running.
+        assert!(matches!(mgr.start(&id2), Err(KukuError::AdmissionDenied(_))));
+
+        // Live instance is not reaped.
+        assert!(mgr.reap_exited_instances().is_empty());
+
+        // Simulate unexpected QEMU child exit.
+        alive_by_id
+            .lock()
+            .unwrap()
+            .get(&id1)
+            .unwrap()
+            .store(false, Ordering::SeqCst);
+
+        let reaped = mgr.reap_exited_instances();
+        assert_eq!(reaped, vec![id1.clone()]);
+        assert!(
+            shutdown_by_id
+                .lock()
+                .unwrap()
+                .get(&id1)
+                .unwrap()
+                .load(Ordering::SeqCst),
+            "reap_exited_instances must invoke shutdown() cleanup on dead handles"
+        );
+        assert_eq!(mgr.status(&id1), Some(VmStatus::Stopped));
+        assert_eq!(mgr.get_pid(&id1), None);
+        assert_eq!(mgr.focus_state(&id1), FocusState::Focused);
+        assert_eq!(mgr.admission_snapshot().active_vms, 0);
+        assert_eq!(mgr.admission_snapshot().allocated_memory_mb, 0);
+
+        // Admission slot is released so vm-2 can now start cleanly.
+        mgr.start(&id2).expect("vm-2 should start after dead vm-1 is reaped");
+        assert_eq!(mgr.admission_snapshot().active_vms, 1);
+        assert_eq!(mgr.admission_snapshot().allocated_memory_mb, 2048);
+
+        // Stopping vm-2 also frees admission so crashed vm-1 can 1-click restart.
+        mgr.stop(&id2).unwrap();
+        mgr.start(&id1).expect("reaped Stopped vm-1 should restart cleanly");
+        assert_eq!(mgr.status(&id1), Some(VmStatus::Running));
+        mgr.stop(&id1).unwrap();
+    }
+
+    #[test]
+    fn list_automatically_reaps_exited_instances() {
+        use crate::integration::{DisplayMode, OwnerKind, RootMode};
+
+        struct CrashableControl {
+            alive: Arc<AtomicBool>,
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl VmInstanceControl for CrashableControl {
+            fn send_touch(&mut self, _x: u32, _y: u32, _pressure: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_alive(&mut self) -> bool {
+                self.alive.load(Ordering::SeqCst)
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mgr = VmManager::new();
+        let id1 = mgr.create(test_config("vm-adopted-crash")).unwrap();
+        let id2 = mgr.create(test_config("vm-live-sibling")).unwrap();
+        mgr.start(&id2).unwrap();
+
+        let alive1 = Arc::new(AtomicBool::new(true));
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let rt1 = VmRuntime {
+            vm_id: id1.clone(),
+            owner_pid: 1111,
+            owner_kind: OwnerKind::Headless,
+            serial: Some("emulator-5554".to_owned()),
+            console_port: Some(5554),
+            adb_port: Some(5555),
+            grpc_port: Some(8556),
+            qmp_socket: Some("/tmp/vm-adopted-crash.qmp".to_owned()),
+            iosurface_socket: None,
+            qemu_pid: Some(2222),
+            started_at_ms: 100_000,
+            heartbeat_ms: 101_000,
+            display: DisplayMode::Headless,
+            window_hidden: false,
+            root_mode: RootMode::SuOnly,
+            capabilities: None,
+            capabilities_cached_at_ms: None,
+        };
+        let handle1 = VmHandle::new(
+            id1.clone(),
+            Some(2222),
+            "/tmp/vm-adopted-crash.qmp",
+            Box::new(CrashableControl {
+                alive: Arc::clone(&alive1),
+                shutdown_called: Arc::clone(&shutdown1),
+            }),
+        );
+        mgr.adopt_with_handle(&rt1, handle1).unwrap();
+        assert_eq!(mgr.admission_snapshot().active_vms, 2);
+
+        // Crash only the adopted instance; sibling stays alive.
+        alive1.store(false, Ordering::SeqCst);
+        let summaries = mgr.list();
+        let s1 = summaries.iter().find(|s| s.id == id1).unwrap();
+        let s2 = summaries.iter().find(|s| s.id == id2).unwrap();
+        assert_eq!(s1.status, VmStatus::Stopped);
+        assert_eq!(s1.started_at_ms, None);
+        assert!(!s1.is_adopted);
+        assert!(shutdown1.load(Ordering::SeqCst));
+        assert_eq!(s2.status, VmStatus::Running);
+        assert_eq!(mgr.admission_snapshot().active_vms, 1);
+
+        mgr.stop(&id2).unwrap();
     }
 }

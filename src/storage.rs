@@ -159,7 +159,7 @@ impl ProxyConfig {
 }
 
 /// Detects the host OS preferred language tag (`AppleLanguages` / `AppleLocale` on macOS,
-/// or `LC_ALL` / `LANG`), falling back cleanly to `"en-US"`.
+/// or `LC_ALL` / `LANG`), falling back cleanly to `"en"`.
 pub fn detect_os_locale_tag() -> String {
     #[cfg(target_os = "macos")]
     {
@@ -211,19 +211,60 @@ pub fn detect_os_locale_tag() -> String {
             }
         }
     }
-    "en-US".to_owned()
+    "en".to_owned()
+}
+
+/// Normalizes an arbitrary OS/user locale tag onto one of the 10 canonical KuKuVM
+/// language codes (`en`, `zh-CN`, `ja`, `es`, `de`, `pt-BR`, `ru`, `ko`, `zh-TW`, `fr`),
+/// falling back strictly to `"en"` for unsupported or empty inputs.
+pub fn normalize_supported_language(raw: &str) -> &'static str {
+    let clean = raw.trim().replace('_', "-");
+    if clean.is_empty() {
+        return "en";
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower == "zh-tw"
+        || lower.starts_with("zh-tw-")
+        || lower == "zh-hk"
+        || lower.starts_with("zh-hk-")
+        || lower == "zh-mo"
+        || lower.starts_with("zh-mo-")
+        || lower == "zh-hant"
+        || lower.starts_with("zh-hant-")
+    {
+        "zh-TW"
+    } else if lower == "zh"
+        || lower == "cn"
+        || lower == "zh-cn"
+        || lower.starts_with("zh-cn-")
+        || lower == "zh-sg"
+        || lower.starts_with("zh-sg-")
+        || lower == "zh-hans"
+        || lower.starts_with("zh-hans-")
+        || lower.starts_with("zh-")
+    {
+        "zh-CN"
+    } else if lower == "ja" || lower.starts_with("ja-") {
+        "ja"
+    } else if lower == "es" || lower.starts_with("es-") {
+        "es"
+    } else if lower == "de" || lower.starts_with("de-") {
+        "de"
+    } else if lower == "pt" || lower.starts_with("pt-") {
+        "pt-BR"
+    } else if lower == "ru" || lower.starts_with("ru-") {
+        "ru"
+    } else if lower == "ko" || lower.starts_with("ko-") {
+        "ko"
+    } else if lower == "fr" || lower.starts_with("fr-") {
+        "fr"
+    } else {
+        "en"
+    }
 }
 
 fn default_language() -> String {
-    let tag = detect_os_locale_tag();
-    let lower = tag.to_ascii_lowercase();
-    if lower.starts_with("zh") {
-        "zh-CN".to_owned()
-    } else if lower.starts_with("en") {
-        "en-US".to_owned()
-    } else {
-        tag
-    }
+    normalize_supported_language(&detect_os_locale_tag()).to_owned()
 }
 
 fn default_theme() -> String {
@@ -309,7 +350,7 @@ pub struct AppSettings {
     /// Applies deep Android OS responsiveness & render optimizations automatically after VM boot (default: true).
     #[serde(default = "default_true")]
     pub deep_optimize_guest: bool,
-    /// UI language code matching `src/i18n/locales/*.json` (e.g. `"zh-CN"` or `"en-US"`).
+    /// UI language code matching `src/i18n/locales/*.json` (e.g. `"en"`, `"zh-CN"`, `"ja"`).
     /// Also seeds the initial Android OS locale for newly initialized VMs.
     #[serde(default = "default_language")]
     pub language: String,
@@ -1651,5 +1692,44 @@ mod tests {
         assert_eq!(WorkspaceStore::load_all_vm_runtimes(&dir), vec![rt_b]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_os_locale_tags_to_canonical_ten_languages_with_english_fallback() {
+        assert_eq!(normalize_supported_language("en"), "en");
+        assert_eq!(normalize_supported_language("en-US"), "en");
+        assert_eq!(normalize_supported_language("en_GB"), "en");
+        assert_eq!(normalize_supported_language("zh"), "zh-CN");
+        assert_eq!(normalize_supported_language("zh-CN"), "zh-CN");
+        assert_eq!(normalize_supported_language("zh_SG"), "zh-CN");
+        assert_eq!(normalize_supported_language("zh-Hans-CN"), "zh-CN");
+        assert_eq!(normalize_supported_language("cn"), "zh-CN");
+        assert_eq!(normalize_supported_language("zh-TW"), "zh-TW");
+        assert_eq!(normalize_supported_language("zh-HK"), "zh-TW");
+        assert_eq!(normalize_supported_language("zh_MO"), "zh-TW");
+        assert_eq!(normalize_supported_language("zh-Hant"), "zh-TW");
+        assert_eq!(normalize_supported_language("zh-Hant-TW"), "zh-TW");
+        assert_eq!(normalize_supported_language("ja"), "ja");
+        assert_eq!(normalize_supported_language("ja-JP"), "ja");
+        assert_eq!(normalize_supported_language("es"), "es");
+        assert_eq!(normalize_supported_language("es-MX"), "es");
+        assert_eq!(normalize_supported_language("de"), "de");
+        assert_eq!(normalize_supported_language("de-DE"), "de");
+        assert_eq!(normalize_supported_language("pt"), "pt-BR");
+        assert_eq!(normalize_supported_language("pt-PT"), "pt-BR");
+        assert_eq!(normalize_supported_language("pt_BR"), "pt-BR");
+        assert_eq!(normalize_supported_language("ru"), "ru");
+        assert_eq!(normalize_supported_language("ru-RU"), "ru");
+        assert_eq!(normalize_supported_language("ko"), "ko");
+        assert_eq!(normalize_supported_language("ko-KR"), "ko");
+        assert_eq!(normalize_supported_language("fr"), "fr");
+        assert_eq!(normalize_supported_language("fr-CA"), "fr");
+        // Unsupported/empty tags fall back strictly to English ("en")
+        assert_eq!(normalize_supported_language("it"), "en");
+        assert_eq!(normalize_supported_language("it-IT"), "en");
+        assert_eq!(normalize_supported_language("hi"), "en");
+        assert_eq!(normalize_supported_language("hi-IN"), "en");
+        assert_eq!(normalize_supported_language("ar-SA"), "en");
+        assert_eq!(normalize_supported_language(""), "en");
     }
 }
